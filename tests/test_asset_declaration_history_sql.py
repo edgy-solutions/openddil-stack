@@ -177,8 +177,8 @@ def test_one_assets_amend_leaves_anothers_record_alone():
 
 @requires_pg
 def test_amend_dims_is_a_source_of_both_tables_and_a_rebuilt_serial_is_kept():
-    corr = ("INSERT INTO asset_correlation (serial, asset_id, edge_id, owning_tier, declared_by, declared_at, source) "
-            "VALUES ('S1', 'A1', 'edge-01', 'edge', 'person-1', %s, 'amend-dims') ON CONFLICT DO NOTHING;" % lbv._lit(T2))
+    corr = ("INSERT INTO asset_correlation (serial, asset_id, edge_id, originator_nation, declared_by, declared_at, source) "
+            "VALUES ('S1', 'A1', 'edge-01', 'ATL', 'person-1', %s, 'amend-dims') ON CONFLICT DO NOTHING;" % lbv._lit(T2))
     rows = lbv._run("\n".join([corr, corr, "SELECT 'n', serial, source FROM asset_correlation;"]))
     assert rows["n"] == [["S1", "amend-dims"]]
 
