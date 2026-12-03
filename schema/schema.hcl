@@ -2598,6 +2598,167 @@ table "asset_declaration_history" {
   }
 }
 
+# Site declarations (ADR-0055 section 1a), the latest record per id. Never
+# pruned (migration 20261205000000).
+table "site_declaration" {
+  schema = schema.public
+
+  column "declaration_id" {
+    type = text
+    null = false
+  }
+
+  column "kind" {
+    type = text
+    null = false
+  }
+
+  column "scope_kind" {
+    type = text
+    null = true
+  }
+
+  column "scope_id" {
+    type = text
+    null = true
+  }
+
+  column "records" {
+    type = sql("text[]")
+    null = true
+  }
+
+  column "match" {
+    type = jsonb
+    null = true
+  }
+
+  column "asset_id" {
+    type = text
+    null = true
+  }
+
+  column "originator_nation" {
+    type = text
+    null = true
+  }
+
+  column "releasable_to" {
+    type = sql("text[]")
+    null = true
+  }
+
+  column "dims" {
+    type = jsonb
+    null = true
+  }
+
+  column "declared_under" {
+    type = text
+    null = true
+  }
+
+  column "declared_by" {
+    type = text
+    null = false
+  }
+
+  column "declared_at" {
+    type = timestamptz
+    null = false
+  }
+
+  column "declared_role" {
+    type = text
+    null = false
+  }
+
+  column "reason" {
+    type = text
+    null = false
+  }
+
+  column "status" {
+    type = text
+    null = false
+  }
+
+  column "supersedes" {
+    type = text
+    null = true
+  }
+
+  column "edge_id" {
+    type = text
+    null = false
+  }
+
+  column "region_id" {
+    type = text
+    null = true
+  }
+
+  column "owning_tier" {
+    type = text
+    null = false
+  }
+
+  column "updated_at" {
+    type = timestamptz
+    null = false
+    default = sql("now()")
+  }
+
+  primary_key {
+    columns = [column.declaration_id]
+  }
+
+  index "site_declaration_scope" {
+    columns = [column.scope_kind, column.scope_id]
+    where   = "status = 'active'"
+  }
+
+  check "site_declaration_kind_check" {
+    expr = "kind IN ('site', 'rule', 'exemption')"
+  }
+
+  check "site_declaration_status_check" {
+    expr = "status IN ('active', 'withdrawn')"
+  }
+
+  check "site_declaration_scope_kind_check" {
+    expr = "scope_kind IN ('edge', 'tier', 'logistics-site')"
+  }
+
+  check "site_declaration_records_check" {
+    expr = "records <@ ARRAY['entity', 'logistics', 'spares']"
+  }
+
+  check "site_declaration_rule_check" {
+    expr = "kind <> 'rule' OR match IS NOT NULL"
+  }
+
+  check "site_declaration_exemption_check" {
+    expr = "kind <> 'exemption' OR (asset_id IS NOT NULL AND originator_nation IS NULL)"
+  }
+
+  check "site_declaration_labelled_check" {
+    expr = "kind = 'exemption' OR (scope_kind IS NOT NULL AND originator_nation IS NOT NULL AND records IS NOT NULL AND cardinality(records) > 0 AND releasable_to IS NOT NULL)"
+  }
+
+  check "site_declaration_dims_check" {
+    expr = "dims IS NULL OR (jsonb_typeof(dims) = 'object' AND NOT (dims ? 'nation'))"
+  }
+
+  check "site_declaration_exemption_dims_check" {
+    expr = "kind <> 'exemption' OR (dims IS NULL AND declared_under IS NULL)"
+  }
+
+  check "site_declaration_declared_under_check" {
+    expr = "dims IS NULL OR declared_under IS NOT NULL"
+  }
+}
+
 table "asset_correlation" {
   schema = schema.public
 
