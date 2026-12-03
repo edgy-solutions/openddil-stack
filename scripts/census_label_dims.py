@@ -1,0 +1,756 @@
+#!/usr/bin/env python3
+"""List the declarations that state no value for a dimension the policy declares.
+
+For one pending policy file: which declarations, in use at this tier, state no
+value for a dimension that the policy declares (every dimension except nation)?
+Activation would withhold the records they cover (ADR-0055 section 1).
+DRAFT-SPEC-label-dims-site-and-census, Part A.
+
+    python scripts/census_label_dims.py --policy FILE --helm-dir ../openddil-helm \\
+        -n NS --pod POD [--site-dims-read] --out DIR
+
+SOURCES (each can label a record; only the first two can state a dimension)
+    asset_declaration            id: asset_id. States a dimension in dims.
+    site_declaration             active kind site or rule, when the table exists.
+                                 id: declaration_id. Judged by its dims only
+                                 with --site-dims-read (Part B rolled and HELD at
+                                 this tier); without it every dimension is
+                                 cannot_state. An exemption and a withdrawn
+                                 record are not listed.
+    file assets row, file default   /ontology/releasability.yaml in the pods that
+                                 mount it. cannot_state.
+    sidecar rule or override     DIS_NATION_RULES in the ingest Deployment. An
+                                 exempt override is not listed. cannot_state.
+    logistics sim defaults       edge defaults, site nation and sites. cannot_state.
+The four legacy sources are read as migrate_site_declarations.py plan reads
+them (openddil-contracts scripts/migrate_site_declarations.py at fb8777a,
+branch lib/openddil-labels-policy): an env var that is not inline is refused.
+A source the Deployments do not hold prints "not at this tier", decided from
+the Deployments present and never from a failed read.
+
+VERDICTS, one line per declaration and dimension that is not stated:
+    stated             dims has the key and the policy's own check accepts it.
+                       [] is a stated value.
+    no_value           dims is NULL, or the key is absent or empty.
+    out_of_vocabulary  a value the policy does not list.
+    malformed          the wrong shape for the dimension's type.
+    cannot_state       the source has no way to state a dimension.
+    undeclared_key     dims holds a key the policy does not declare.
+Each line is source, id, dimension, verdict, owner, date (TAB-separated). No
+nation, holder or vocabulary value is printed or written, and no raw dims.
+
+READ ONLY, AND SHOWN TO BE. Every store read is one psql call whose SQL is
+BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; ... COMMIT; so the
+server refuses a write. All census rows come from one such transaction. The row
+count of each table read is taken in its own such transaction before and after
+and printed; a difference is reported, not failed. kubectl is built by one
+function that allows only get (deployments, pods) and exec (psql, or cat of a
+file). Secrets are never read. The only writes are census.json and census.md
+under --out, at the end, by temp file and rename.
+
+EXIT CODES: 0 every declaration is stated for every dimension; 1 some are not
+(the list names each); 3 refused, naming the source (the policy file, an
+unreadable source, asset_declaration.dims absent, --site-dims-read with no
+site_declaration.dims), and no file is written; 78 the cluster guard refused.
+A source that cannot be read is a refusal, never an empty list. Order: parse
+arguments, load the policy file, the cluster guard, then reads.
+
+Standard library only (PyYAML is used for a releasability file that is not JSON).
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+_HERE = pathlib.Path(__file__).resolve().parent
+
+
+def _load(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, _HERE / filename)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+bf = _load("backfill_label_key_shared", "backfill_label_key.py")
+lpf = _load("label_policy_files_shared", "label_policy_files.py")
+from openddil_labels import admission  # noqa: E402  (lpf put scripts/vendor on sys.path)
+from openddil_labels.model import Declaration, normalise_name  # noqa: E402
+
+Refusal, run_guard = bf.Refusal, bf.run_guard
+EXIT_OK, EXIT_REFUSED, EXIT_GUARD = bf.EXIT_OK, bf.EXIT_REFUSED, bf.EXIT_GUARD
+EXIT_SOME = 1
+
+STATED, NO_VALUE, OUT_OF_VOCAB = "stated", "no_value", "out_of_vocabulary"
+MALFORMED, CANNOT_STATE, UNDECLARED = "malformed", "cannot_state", "undeclared_key"
+VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED)
+
+SOURCES = ("asset_declaration", "site_declaration", "file_assets_row",
+           "file_default", "sidecar", "sim_defaults")
+READ, NOT_HERE, NO_TABLE = "read", "not at this tier", "absent table"
+
+# --------------------------------------------------------------------------
+# kubectl: one function builds every argv
+# --------------------------------------------------------------------------
+
+ALLOWED_VERBS = ("get", "exec")
+GET_RESOURCES = ("deployments", "pods")
+RO_BEGIN = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;"
+RO_END = "COMMIT;"
+PSQL_FLAGS = ["-q", "-U", None, "-d", None, "-v", "ON_ERROR_STOP=1", "-tA", "-F", "\t"]
+REMOTE_TIMEOUT = ["timeout", "120"]  # every in-pod command runs under it
+SECRET_PATHS = ("/var/run/secrets", "/run/secrets", "/etc/secrets")
+
+
+def wrap_read_only(inner: str) -> str:
+    """The transaction text around one statement. Not a judge of the statement."""
+    return f"{RO_BEGIN} {inner.rstrip().rstrip(';')}; {RO_END}"
+
+
+def read_only(select: str) -> str:
+    """wrap_read_only for a single SELECT, and nothing else."""
+    s = select.strip().rstrip(";")
+    if not re.match(r"\(*\s*SELECT\b", s, re.I) or ";" in s:
+        raise Refusal("a store read must be one SELECT statement")
+    return wrap_read_only(s)
+
+
+def kubectl_argv(base: list[str], verb: str, rest: list[str]) -> list[str]:
+    """Every kubectl argv this script runs. Only get and exec; get only reads
+    deployments or pods as json; exec only runs psql in one read-only
+    transaction, or cat of one file that is not a secrets path."""
+    if verb not in ALLOWED_VERBS:
+        raise Refusal(f"kubectl {verb} is not allowed: only {', '.join(ALLOWED_VERBS)}")
+    if verb == "get":
+        if len(rest) != 3 or rest[0] not in GET_RESOURCES or rest[1:] != ["-o", "json"]:
+            raise Refusal("kubectl get reads only deployments or pods, as json")
+        return base + ["get"] + rest
+    if "--" not in rest:
+        raise Refusal("kubectl exec needs a command after --")
+    i = rest.index("--")
+    head, cmd = rest[:i], rest[i + 1:]
+    if not (len(head) == 1 or (len(head) == 3 and head[1] == "-c")):
+        raise Refusal("kubectl exec takes a pod and optionally -c container")
+    if not cmd:
+        raise Refusal("kubectl exec needs a command after --")
+    if cmd[0] == "psql":
+        flags = cmd[1:-2]
+        if (len(cmd) != 13 or cmd[-2] != "-c"
+                or [f for f, g in zip(flags, PSQL_FLAGS) if g is not None and f != g]
+                or len(flags) != len(PSQL_FLAGS)):
+            raise Refusal("kubectl exec psql has an unexpected argument list")
+        sql = cmd[-1]
+        if not (sql.startswith(RO_BEGIN + " ") and sql.endswith(" " + RO_END)):
+            raise Refusal("psql runs only inside the read-only transaction")
+        return base + ["exec"] + head + ["--"] + REMOTE_TIMEOUT + cmd
+    if cmd[0] == "cat":
+        if len(cmd) != 2 or not cmd[1].startswith("/") or ".." in cmd[1].split("/") \
+                or any(cmd[1].startswith(p) for p in SECRET_PATHS):
+            raise Refusal("kubectl exec cat reads one file path, never a secrets path")
+        return base + ["exec"] + head + ["--"] + REMOTE_TIMEOUT + cmd
+    raise Refusal("kubectl exec runs only psql or cat")
+
+
+class ReadKube(bf.Kube):
+    """backfill_label_key.Kube with every argv built by kubectl_argv."""
+
+    def argv(self, sql: str, timeouts: bool = False) -> list[str]:
+        flags = [self.user if f is None and i == 2 else self.db if f is None else f
+                 for i, f in enumerate(PSQL_FLAGS)]
+        return kubectl_argv(self.base, "exec",
+                            [self.pod, "--", "psql"] + flags + ["-c", sql])
+
+    def _run(self, verb: str, rest: list[str], what: str) -> str:
+        p = self.run(kubectl_argv(self.base, verb, rest), capture_output=True, text=True)
+        if p.returncode != 0:
+            raise Refusal(f"{what}: {p.stderr.strip()[:300]}")
+        return p.stdout
+
+    def get_json(self, resource: str) -> dict:
+        out = self._run("get", [resource, "-o", "json"], f"kubectl get {resource}")
+        try:
+            doc = json.loads(out)
+        except ValueError:
+            raise Refusal(f"kubectl get {resource}: not JSON")
+        if not isinstance(doc, dict):
+            raise Refusal(f"kubectl get {resource}: not an object")
+        return doc
+
+    def cat(self, pod: str, container: str, path: str) -> str:
+        return self._run("exec", [pod, "-c", container, "--", "cat", path],
+                         f"cat {path} in {pod}")
+
+
+# --------------------------------------------------------------------------
+# Store reads: SQL text and parsing
+# --------------------------------------------------------------------------
+
+TABLES = ("asset_declaration", "site_declaration")
+END7 = "SELECT 'end', '', '', '', '', '', ''"
+SHAPE_SQL = (
+    "SELECT 'tbl', t, (to_regclass('public.' || t) IS NOT NULL)::text "
+    "FROM unnest(ARRAY['asset_declaration', 'site_declaration']) AS t "
+    "UNION ALL SELECT 'col', table_name::text, column_name::text "
+    "FROM information_schema.columns WHERE table_schema = 'public' "
+    "AND table_name IN ('asset_declaration', 'site_declaration') "
+    "UNION ALL SELECT 'end', '', ''"
+)
+
+
+def count_sql(table: str) -> str:
+    if table not in TABLES:
+        raise ValueError(table)
+    return (f"SELECT 'count', count(*)::text, '' FROM {table} "
+            "UNION ALL SELECT 'end', '', ''")
+
+
+def census_sql(site_table: bool, site_dims: bool) -> str:
+    """Every census row, one statement. Columns: tag, id, kind, status, owner,
+    date, dims (text, empty for NULL). Site dims are selected only when asked."""
+    parts = ["(SELECT 'asset', asset_id, '', '', coalesce(declared_by, ''), "
+             "coalesce(declared_at::text, ''), coalesce(dims::text, '') "
+             "FROM asset_declaration ORDER BY asset_id)"]
+    if site_table:
+        dims = "coalesce(dims::text, '')" if site_dims else "''"
+        parts.append("(SELECT 'site', declaration_id, kind, status, coalesce(declared_by, ''), "
+                     f"coalesce(declared_at::text, ''), {dims} "
+                     "FROM site_declaration ORDER BY declaration_id)")
+    parts.append(END7)
+    return " UNION ALL ".join(parts)
+
+
+def parse_rows(out: str, width: int, what: str) -> list[list[str]]:
+    """Rows of a read, without its end row. No end row, a row of the wrong
+    width, or two end rows is a refusal: an empty result is never assumed."""
+    lines = out.replace("\r", "").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    rows, ends = [], 0
+    for n, line in enumerate(lines, 1):
+        f = line.split("\t")
+        if len(f) != width:
+            raise Refusal(f"{what}: result line {n} has {len(f)} fields, not {width}")
+        if f[0] == "end":
+            ends += 1
+        else:
+            rows.append(f)
+    if ends != 1:
+        raise Refusal(f"{what}: the result did not end as expected")
+    return rows
+
+
+def store_read(kube: ReadKube, select: str, width: int, what: str) -> list[list[str]]:
+    return parse_rows(kube.psql(read_only(select)), width, what)
+
+
+def read_shape(kube: ReadKube, site_dims_read: bool) -> dict:
+    rows = store_read(kube, SHAPE_SQL, 3, "store shape")
+    tbl = {a: b == "true" for t, a, b in rows if t == "tbl"}  # boolean::text is true/false, not t/f
+    cols: dict[str, set] = {}
+    for t, a, b in rows:
+        if t == "col":
+            cols.setdefault(a, set()).add(b)
+    if set(tbl) != set(TABLES):
+        raise Refusal("store shape: the table list did not come back")
+    if not tbl["asset_declaration"]:
+        raise Refusal("asset_declaration: no such table")
+    need = {"asset_declaration": {"asset_id", "declared_by", "declared_at"},
+            "site_declaration": {"declaration_id", "kind", "status", "declared_by", "declared_at"}}
+    for t in TABLES:
+        if tbl[t] and need[t] - cols.get(t, set()):
+            raise Refusal(f"{t}: missing column(s) " + ", ".join(sorted(need[t] - cols.get(t, set()))))
+    if "dims" not in cols.get("asset_declaration", set()):
+        raise Refusal("asset_declaration.dims is absent (migration 20261202000000 is not applied)")
+    if site_dims_read and "dims" not in cols.get("site_declaration", set()):
+        raise Refusal("--site-dims-read, but site_declaration.dims is absent "
+                      "(no site_declaration table, or no dims column)")
+    return {"site_table": tbl["site_declaration"],
+            "site_dims_column": "dims" in cols.get("site_declaration", set())}
+
+
+def read_counts(kube: ReadKube, tables: list[str]) -> dict:
+    out = {}
+    for t in tables:
+        rows = store_read(kube, count_sql(t), 3, f"{t} row count")
+        if len(rows) != 1 or not rows[0][1].isdigit():
+            raise Refusal(f"{t} row count: unexpected result")
+        out[t] = int(rows[0][1])
+    return out
+
+
+def _dims_of(text: str, what: str):
+    if text == "":
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise Refusal(f"{what}: dims is not JSON")
+
+
+def store_declarations(rows: list[list[str]]) -> tuple[list[dict], dict]:
+    """(declarations to judge, {excluded kind: n}) from census rows."""
+    decls, excluded = [], {"exemption": 0, "withdrawn": 0}
+    for tag, id_, kind, status, owner, date, dims in rows:
+        if tag == "asset":
+            decls.append({"source": "asset_declaration", "id": id_, "owner": owner, "date": date,
+                          "can_state": True, "dims": _dims_of(dims, "asset_declaration " + id_)})
+        elif tag == "site":
+            if kind not in ("site", "rule", "exemption") or status not in ("active", "withdrawn"):
+                raise Refusal("site_declaration: a kind or status outside the design")
+            if status == "withdrawn":
+                excluded["withdrawn"] += 1
+            elif kind == "exemption":
+                excluded["exemption"] += 1
+            else:
+                decls.append({"source": "site_declaration", "id": id_, "owner": owner, "date": date,
+                              "can_state": None, "dims": _dims_of(dims, "site_declaration " + id_)})
+        else:
+            raise Refusal("census: an unexpected row tag")
+    return decls, excluded
+
+
+# --------------------------------------------------------------------------
+# The four legacy sources (as migrate_site_declarations.py plan reads them)
+# --------------------------------------------------------------------------
+
+WATCHED_ENV = ("DIS_NATION_RULES", "LOGISTICS_SIM_SITE_NATION",
+               "LOGISTICS_SIM_RELEASABILITY_EDGE_DEFAULTS",
+               "LOGISTICS_SIM_RELEASABILITY_PATH", "LOGISTICS_SIM_CONFIG_PATH")
+
+
+def env_of(container: dict) -> dict:
+    out = {}
+    for e in container.get("env") or []:
+        if "value" in e:
+            out[e["name"]] = e["value"]
+        elif "valueFrom" in e:
+            out[e["name"]] = {"valueFrom": e["valueFrom"]}
+    return out
+
+
+def sources_from_deployments(deps: dict) -> dict:
+    """kubectl get deployments -o json -> what each workload holds. Differs from
+    migrate's sources_from_pods in reading Deployments (the spec's rule for
+    'not at this tier'), so a scaled-down Deployment still counts as present."""
+    ingest: dict[str, str] = {}
+    sims, onto, edges = [], [], set()
+    for dep in deps.get("items") or []:
+        name = dep["metadata"]["name"]
+        for c in (((dep.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []:
+            env = env_of(c)
+            for k in WATCHED_ENV:
+                if isinstance(env.get(k), dict):
+                    raise Refusal(f"{name}/{c['name']}: {k} is not inline "
+                                  f"({sorted(env[k]['valueFrom'])[0]}); read it "
+                                  "and restate it inline before the census")
+            edge = env.get("OPENDDIL_EDGE_ID")
+            if isinstance(edge, str) and edge:
+                edges.add(edge)
+            if "DIS_NATION_RULES" in env:
+                if not isinstance(edge, str) or not edge:
+                    raise Refusal(f"{name}/{c['name']}: DIS_NATION_RULES with no OPENDDIL_EDGE_ID")
+                prev = ingest.get(edge)
+                if prev is not None and prev != env["DIS_NATION_RULES"]:
+                    raise Refusal(f"edge {edge}: two different DIS_NATION_RULES "
+                                  f"(second at {name}/{c['name']})")
+                ingest[edge] = env["DIS_NATION_RULES"]
+            if "LOGISTICS_SIM_CONFIG_PATH" in env:
+                sims.append({"deployment": name, "container": c["name"], "env": env})
+            if any(m.get("mountPath") == "/ontology" for m in c.get("volumeMounts") or []):
+                onto.append((name, c["name"]))
+    return {"ingest": ingest, "sim": sims, "ontology": onto, "edges": sorted(edges)}
+
+
+def running_pods(pods: dict, deployment: str) -> list[str]:
+    """Running pods owned (through a ReplicaSet) by the Deployment."""
+    out = []
+    for p in pods.get("items") or []:
+        if (p.get("status") or {}).get("phase") != "Running":
+            continue
+        for o in (p.get("metadata") or {}).get("ownerReferences") or []:
+            if o.get("kind") == "ReplicaSet" and o.get("name", "").rsplit("-", 1)[0] == deployment:
+                out.append(p["metadata"]["name"])
+                break
+    return sorted(out)
+
+
+def parse_doc(text: str, what: str) -> dict:
+    """A YAML (or JSON) document that must be a mapping. JSON is read as JSON;
+    anything else needs PyYAML."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        try:
+            import yaml
+        except ImportError:
+            raise Refusal(f"{what}: not JSON, and PyYAML is not installed to read it")
+        try:
+            doc = yaml.safe_load(text)
+        except Exception:
+            raise Refusal(f"{what}: does not parse")
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        raise Refusal(f"{what}: not a mapping")
+    return doc
+
+
+def sim_defaults(env: dict, sim_cfg: dict, rel_doc: dict) -> dict:
+    """migrate_site_declarations.sim_defaults, followed unchanged."""
+    edge_defaults: dict[str, str] = {}
+    raw = env.get("LOGISTICS_SIM_RELEASABILITY_EDGE_DEFAULTS")
+    if raw is not None:
+        for pair in filter(None, (p.strip() for p in raw.split(","))):
+            edge, _, nation = pair.partition("=")
+            if not edge.strip() or not nation.strip():
+                raise Refusal("LOGISTICS_SIM_RELEASABILITY_EDGE_DEFAULTS: a pair does not parse")
+            edge_defaults[edge.strip()] = nation.strip()
+    else:
+        edge_defaults = {str(k): str(v) for k, v in
+                         (sim_cfg.get("releasability_edge_defaults") or {}).items()}
+    site_nation = env.get("LOGISTICS_SIM_SITE_NATION", str(sim_cfg.get("site_nation") or ""))
+    sites = {str(s): str((row or {}).get("nation") or "") for s, row in
+             (((sim_cfg.get("parts_availability") or {}).get("sites")) or {}).items()}
+    return {"edge_defaults": edge_defaults,
+            "document_default": rel_doc.get("default_originator_nation"),
+            "site_nation": site_nation or "", "sites": sites}
+
+
+def _legacy(source: str, id_: str, owner: str = "", date: str = "") -> dict:
+    return {"source": source, "id": id_, "owner": owner, "date": date,
+            "can_state": False, "dims": None}
+
+
+def file_declarations(rel_doc: dict) -> tuple[list[dict], list[dict]]:
+    """(file assets rows, file default) as declarations that cannot state."""
+    assets = rel_doc.get("assets") or {}
+    if not isinstance(assets, dict):
+        raise Refusal("releasability file: assets is not a mapping")
+    rows = []
+    for urn, row in sorted(assets.items(), key=lambda kv: str(kv[0])):
+        if row is not None and not isinstance(row, dict):
+            raise Refusal("releasability file: an assets row is not a mapping")
+        row = row or {}
+        rows.append(_legacy("file_assets_row", str(urn), str(row.get("declared_by") or ""),
+                            str(row.get("declared_at") or "")))
+    default = [_legacy("file_default", "file-default")] if rel_doc.get("default_originator_nation") else []
+    return rows, default
+
+
+def sidecar_declarations(ingest: dict) -> tuple[list[dict], int]:
+    """(rules and overrides, exempt overrides left out)."""
+    out, exempt = [], 0
+    for edge in sorted(ingest):
+        try:
+            doc = json.loads(ingest[edge] or "{}")
+        except ValueError:
+            raise Refusal(f"edge {edge}: DIS_NATION_RULES is not JSON")
+        if not isinstance(doc, dict):
+            raise Refusal(f"edge {edge}: DIS_NATION_RULES is not an object")
+        overrides, rules = doc.get("overrides") or {}, doc.get("rules") or []
+        if not isinstance(overrides, dict) or not isinstance(rules, list):
+            raise Refusal(f"edge {edge}: DIS_NATION_RULES has the wrong shape")
+        for urn, nation in sorted(overrides.items()):
+            if nation == "exempt":
+                exempt += 1
+            else:
+                out.append(_legacy("sidecar", f"{edge}/override/{urn}"))
+        for i, _rule in enumerate(rules):
+            out.append(_legacy("sidecar", f"{edge}/rule/{i}"))
+    return out, exempt
+
+
+def sim_declarations(sim: dict, edges: list[str]) -> tuple[list[dict], int]:
+    """The defaults in use, in migrate's precedence for each running edge, and
+    each site with a nation. (declarations, edge defaults for no running edge)."""
+    out = []
+    for edge in edges:
+        if edge in sim["edge_defaults"] or sim["document_default"] or sim["site_nation"]:
+            out.append(_legacy("sim_defaults", f"edge:{edge}"))
+    unused = len(set(sim["edge_defaults"]) - set(edges))
+    for site, nation in sorted(sim["sites"].items()):
+        if nation:
+            out.append(_legacy("sim_defaults", f"site:{site}"))
+    return out, unused
+
+
+def read_legacy(kube: ReadKube) -> dict:
+    """The four legacy sources: {source: (state, [declarations])} plus notes."""
+    found = sources_from_deployments(kube.get_json("deployments"))
+    pods = kube.get_json("pods")
+    state = {s: (NOT_HERE, []) for s in ("file_assets_row", "file_default", "sidecar", "sim_defaults")}
+    notes = {"exempt_overrides_left_out": 0, "sim_edge_defaults_for_no_running_edge": 0}
+
+    rel_doc: dict = {}
+    if found["ontology"]:
+        texts = set()
+        for dep, container in found["ontology"]:
+            names = running_pods(pods, dep)
+            if not names:
+                raise Refusal(f"/ontology/releasability.yaml: no Running pod of {dep} to read it from")
+            for pod in names:
+                texts.add(kube.cat(pod, container, "/ontology/releasability.yaml"))
+        if len(texts) != 1:
+            raise Refusal(f"/ontology/releasability.yaml differs across {len(texts)} pods; "
+                          "one deployment, one file")
+        rel_doc = parse_doc(texts.pop(), "/ontology/releasability.yaml")
+        rows, default = file_declarations(rel_doc)
+        state["file_assets_row"] = (READ, rows)
+        state["file_default"] = (READ, default)
+
+    if found["ingest"]:
+        decls, notes["exempt_overrides_left_out"] = sidecar_declarations(found["ingest"])
+        state["sidecar"] = (READ, decls)
+
+    if found["sim"]:
+        if len({json.dumps(s["env"], sort_keys=True) for s in found["sim"]}) > 1:
+            raise Refusal("two logistics sims with different env")
+        s = found["sim"][0]
+        names = running_pods(pods, s["deployment"])
+        if not names:
+            raise Refusal(f"logistics sim: no Running pod of {s['deployment']} to read its files from")
+        pod = names[0]
+        cfg = parse_doc(kube.cat(pod, s["container"], s["env"]["LOGISTICS_SIM_CONFIG_PATH"]),
+                        "logistics sim config")
+        rel_path = s["env"].get("LOGISTICS_SIM_RELEASABILITY_PATH",
+                                cfg.get("releasability_path", "/ontology/releasability.yaml"))
+        sim_rel = parse_doc(kube.cat(pod, s["container"], rel_path), "logistics sim releasability file")
+        try:
+            sim = sim_defaults(s["env"], cfg, sim_rel)
+            decls, notes["sim_edge_defaults_for_no_running_edge"] = sim_declarations(sim, found["edges"])
+        except (AttributeError, TypeError, ValueError):
+            raise Refusal("logistics sim defaults: do not parse")
+        state["sim_defaults"] = (READ, decls)
+    return {"state": state, "notes": notes}
+
+
+# --------------------------------------------------------------------------
+# Judging (the policy library's own value check)
+# --------------------------------------------------------------------------
+
+def checked_dimensions(policy) -> list:
+    return [d for d in policy.declaration.dimensions if d.name != "nation"]
+
+
+def judge_dimension(dim, dims) -> str:
+    """The verdict for one dimension of one dims value (None, or parsed JSON)."""
+    if dims is None:
+        return NO_VALUE
+    if not isinstance(dims, dict):
+        return MALFORMED
+    keys = []
+    for k in dims:
+        try:
+            if isinstance(k, str) and normalise_name(k) == dim.name:
+                keys.append(k)
+        except ValueError:
+            pass
+    if not keys:
+        return NO_VALUE
+    if len(keys) > 1:
+        return MALFORMED
+    if dims[keys[0]] is None:
+        return NO_VALUE
+    one = Declaration("census-one", (dim,))
+    res = admission.validate({keys[0]: dims[keys[0]]}, one)
+    if isinstance(res, admission.Valid):
+        return STATED
+    if res.reason == admission.VALUE_OUT_OF_VOCABULARY:
+        return OUT_OF_VOCAB
+    if res.reason in (admission.DIMENSION_MISSING, admission.HIERARCHICAL_EMPTY):
+        return NO_VALUE
+    return MALFORMED
+
+
+def undeclared_keys(policy, dims) -> list[str]:
+    if not isinstance(dims, dict):
+        return []
+    out = []
+    for k in dims:
+        try:
+            n = normalise_name(k) if isinstance(k, str) else None
+        except ValueError:
+            n = None
+        if n is None or n == "nation" or policy.declaration.get(n) is None:
+            out.append(k if isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", k)
+                       else "<invalid-name>")
+    return sorted(set(out))
+
+
+def judge(decls: list[dict], policy, site_dims_read: bool) -> list[dict]:
+    """One judgment per declaration and dimension (plus one per undeclared key)."""
+    dims_list = checked_dimensions(policy)
+    out = []
+    for d in decls:
+        can = d["can_state"]
+        if can is None:
+            can = site_dims_read
+        base = {"source": d["source"], "id": d["id"], "owner": d["owner"], "date": d["date"]}
+        for dim in dims_list:
+            v = judge_dimension(dim, d["dims"]) if can else CANNOT_STATE
+            out.append({**base, "dimension": dim.name, "verdict": v})
+        if can:
+            for k in undeclared_keys(policy, d["dims"]):
+                out.append({**base, "dimension": k, "verdict": UNDECLARED})
+    return out
+
+
+# --------------------------------------------------------------------------
+# Output
+# --------------------------------------------------------------------------
+
+def clean(s, limit: int = 120) -> str:
+    s = re.sub(r"[\x00-\x1f\x7f]", " ", str(s)).strip()
+    return (s[:limit] or "-")
+
+
+def line_of(j: dict) -> str:
+    return "\t".join(clean(j[k]) for k in ("source", "id", "dimension", "verdict", "owner", "date"))
+
+
+def build_result(policy, sha: str, site_dims_read: bool, store: dict, judgments: list[dict],
+                 declared: dict, before: dict, after: dict, notes: dict) -> dict:
+    sources = {}
+    for s in SOURCES:
+        st = store["state"][s]
+        js = [j for j in judgments if j["source"] == s]
+        verdicts = {v: sum(1 for j in js if j["verdict"] == v) for v in VERDICTS}
+        sources[s] = {"state": st, "declarations": declared.get(s, 0),
+                      "verdicts": {k: n for k, n in sorted(verdicts.items()) if n}}
+    by_verdict = {v: sum(1 for j in judgments if j["verdict"] == v) for v in VERDICTS}
+    not_stated = sorted((j for j in judgments if j["verdict"] != STATED),
+                        key=lambda j: (j["source"], j["id"], j["dimension"], j["verdict"]))
+    return {
+        "policy_id": policy.policy_id, "policy_sha256": sha,
+        "site_dims_read": site_dims_read,
+        "dimensions_checked": [d.name for d in checked_dimensions(policy)],
+        "sources": sources,
+        "counts_by_verdict": {k: n for k, n in sorted(by_verdict.items()) if n},
+        "not_stated": [{k: j[k] for k in ("source", "id", "dimension", "verdict", "owner", "date")}
+                       for j in not_stated],
+        "row_counts": {"before": before, "after": after,
+                       "changed": sorted(t for t in before if before[t] != after.get(t))},
+        "notes": notes,
+    }
+
+
+def result_md(r: dict) -> str:
+    lines = ["# Label dimension census", "",
+             f"Policy `{r['policy_id']}`, file sha256 `{r['policy_sha256']}`. "
+             f"Site declarations judged by their dims: {'yes' if r['site_dims_read'] else 'no'}.",
+             f"Dimensions checked: {', '.join(r['dimensions_checked']) or 'none (nation only)'}.", "",
+             "## Counts", "", "| source | state | declarations | verdicts |", "|---|---|---|---|"]
+    for s, v in r["sources"].items():
+        verdicts = ", ".join(f"{k} {n}" for k, n in v["verdicts"].items()) or "-"
+        lines.append(f"| {s} | {v['state']} | {v['declarations']} | {verdicts} |")
+    lines += ["", "Row counts before and after: " + (
+        "changed for " + ", ".join(r["row_counts"]["changed"]) if r["row_counts"]["changed"] else "unchanged"),
+        "", "## Not stated", ""]
+    if not r["not_stated"]:
+        lines.append("None.")
+    else:
+        lines += ["| source | id | dimension | verdict | owner | date |", "|---|---|---|---|---|---|"]
+        lines += ["| " + " | ".join(clean(j[k]).replace("|", "/") for k in
+                                    ("source", "id", "dimension", "verdict", "owner", "date")) + " |"
+                  for j in r["not_stated"]]
+    return "\n".join(lines) + "\n"
+
+
+def write_files(out_dir: pathlib.Path, result: dict) -> None:
+    """Both files, at the very end: temp files, then renames."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    texts = {"census.json": json.dumps(result, indent=2, sort_keys=True) + "\n",
+             "census.md": result_md(result)}
+    tmps = {}
+    try:
+        for name, text in texts.items():
+            tmp = out_dir / (name + ".tmp")
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            tmps[name] = tmp
+        for name, tmp in tmps.items():
+            os.replace(tmp, out_dir / name)
+    finally:
+        for tmp in tmps.values():
+            if tmp.exists():
+                tmp.unlink()
+
+
+# --------------------------------------------------------------------------
+# The run
+# --------------------------------------------------------------------------
+
+def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None) -> tuple[dict, int]:
+    out = out or sys.stdout
+    shape = read_shape(kube, site_dims_read)
+    tables = ["asset_declaration"] + (["site_declaration"] if shape["site_table"] else [])
+    before = read_counts(kube, tables)
+    rows = store_read(kube, census_sql(shape["site_table"], site_dims_read and shape["site_dims_column"]),
+                      7, "census")
+    decls, excluded = store_declarations(rows)
+    legacy = read_legacy(kube)
+    after = read_counts(kube, tables)
+
+    state = {"asset_declaration": READ, "site_declaration": READ if shape["site_table"] else NO_TABLE}
+    state.update({s: v[0] for s, v in legacy["state"].items()})
+    for _s, (_st, ds) in legacy["state"].items():
+        decls += ds
+    declared: dict[str, int] = {}
+    for d in decls:
+        declared[d["source"]] = declared.get(d["source"], 0) + 1
+    judgments = judge(decls, policy, site_dims_read)
+    notes = {**legacy["notes"], "site_declarations_left_out": excluded}
+    result = build_result(policy, sha, site_dims_read, {"state": state}, judgments, declared,
+                          before, after, notes)
+
+    if not result["dimensions_checked"]:
+        out.write("the policy declares no dimension besides nation: nothing to check but undeclared keys\n")
+    for j in result["not_stated"]:
+        out.write(line_of(j) + "\n")
+    for s, v in result["sources"].items():
+        out.write(f"summary\t{s}\t{v['state']}\tdeclarations={v['declarations']}\n")
+    for t in sorted(before):
+        out.write(f"summary\trows\t{t}\tbefore={before[t]}\tafter={after[t]}\n")
+    for t in result["row_counts"]["changed"]:
+        out.write(f"row count changed during the read: {t} {before[t]} -> {after[t]}\n")
+    return result, (EXIT_SOME if result["not_stated"] else EXIT_OK)
+
+
+def main(argv: list[str] | None = None, run=subprocess.run) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--policy", required=True, help="the pending policy file")
+    ap.add_argument("--helm-dir", required=True)
+    ap.add_argument("--context", help="must equal the context the guard asserts")
+    ap.add_argument("-n", "--namespace", required=True)
+    ap.add_argument("--pod", required=True, help="the store pod to exec psql in")
+    ap.add_argument("--db", default="openddil")
+    ap.add_argument("--user", default="openddil")
+    ap.add_argument("--site-dims-read", action="store_true",
+                    help="Part B is rolled and HELD at this tier: judge site declarations by their dims")
+    ap.add_argument("--out", required=True, help="directory for census.json and census.md")
+    args = ap.parse_args(argv)
+    try:
+        try:
+            policy, sha = lpf.load_policy_file(args.policy)
+        except lpf.PolicyFileError as exc:
+            raise Refusal(f"policy file: {exc}")
+        ctx = run_guard(pathlib.Path(args.helm_dir), run=run)
+        if args.context and args.context != ctx:
+            raise Refusal(f"--context {args.context} is not the asserted context {ctx}")
+        kube = ReadKube(ctx, args.namespace, args.pod, args.db, args.user, run=run)
+        result, code = run_census(kube, policy, sha, args.site_dims_read)
+        write_files(pathlib.Path(args.out), result)
+        return code
+    except Refusal as r:
+        print(f"REFUSED: {r.reason}", file=sys.stderr)
+        return EXIT_REFUSED
+
+
+if __name__ == "__main__":
+    sys.exit(main())
