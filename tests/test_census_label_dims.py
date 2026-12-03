@@ -814,7 +814,7 @@ class _Stub:
         self.reads = reads
 
     def psql(self, sql, timeouts=False):
-        inner = sql[len(cd.RO_BEGIN) + 1:-len(" COMMIT;")]
+        inner = sql[len(cd.RO_BEGIN) + 1:-len(" COMMIT;")].rstrip(";")
         for key, text in self.reads.items():
             expected = {"shape": cd.SHAPE_SQL, "count_asset": cd.count_sql("asset_declaration"),
                         "count_site": cd.count_sql("site_declaration"),
@@ -864,3 +864,63 @@ def test_pg_real_rows_give_the_verdicts_of_checks_1_to_5(pg_reads, pol):
 def test_pg_a_site_row_with_no_dims_column_reads_without_the_flag(pg_reads):
     # the no-flag census never names site_declaration.dims, so it reads on a table without it
     assert "dims" not in cd.census_sql(True, False).split("'site'")[1].split("FROM")[0]
+
+
+class _PgRun(Fake):
+    """The fake cluster, with every psql call sent to a real server: the argv
+    the script built, after the pod, run here with the test's own connection."""
+
+    def __init__(self, dsn, deployments):
+        super().__init__((), deployments)
+        self.dsn, self.sqls = dsn, []
+
+    def _psql(self, sql):
+        self.sqls.append(sql)
+        return _psql_at(self.dsn, sql)
+
+
+def _psql_at(dsn, sql):
+    return subprocess.run(["psql", "-X", "-q", "-tA", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", dsn, "-c", sql],
+                          capture_output=True, text=True, encoding="utf-8", timeout=120)
+
+
+def _state_of_every_table(dsn) -> dict:
+    """{table: (row count, md5 of all rows)} for every table in the database."""
+    def one(sql):
+        p = _psql_at(dsn, sql)
+        assert p.returncode == 0, p.stderr
+        return p.stdout.strip()
+    names = one("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").split()
+    return {n: tuple(one(f'SELECT count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), \'\')) '
+                         f'FROM "public"."{n}" AS t').split("\t")) for n in names}
+
+
+@requires_pg
+def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys):
+    """The whole script, over committed rows in a database of its own: the row
+    count and the content of every table are equal before and after."""
+    admin = __import__("os").environ["OPENDDIL_TEST_PG_DSN"]
+    name = "census_whole_script"
+    dsn = admin.rsplit("/", 1)[0] + "/" + name
+    assert _psql_at(admin, f"CREATE DATABASE {name}").returncode == 0
+    try:
+        sql = tmp_path / "setup.sql"
+        sql.write_bytes(("\set ON_ERROR_STOP 1\nBEGIN;\n" + lbv._chain(True, None) + "\n" + _pg_setup()
+                         + "\nCOMMIT;\n").encode("utf-8"))
+        p = subprocess.run(["psql", "-X", "-q", "-d", dsn, "-f", str(sql)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=180)
+        assert p.returncode == 0, p.stderr
+        before = _state_of_every_table(dsn)
+        assert before["asset_declaration"][0] == str(len(PG_ASSETS))
+        assert before["site_declaration"][0] == str(len(PG_SITES))
+        run = _PgRun(dsn, ALL_DEPS)
+        code, out, so, err = go(tmp_path, pol, run, "--site-dims-read", capsys=capsys)
+        assert code == 1, err
+        assert len(run.sqls) == 6 and all("READ ONLY" in s for s in run.sqls)
+        assert _state_of_every_table(dsn) == before
+        counts = {"asset_declaration": len(PG_ASSETS), "site_declaration": len(PG_SITES)}
+        assert result_json(out)["row_counts"] == {"before": counts, "after": counts, "changed": []}
+        assert ("asset_declaration", "pa_null", "data_rights_holder", "no_value") in listed(so)
+        assert ("site_declaration", "ps_rule_none", "data_rights_holder", "no_value") in listed(so)
+    finally:
+        _psql_at(admin, f"DROP DATABASE IF EXISTS {name}")
