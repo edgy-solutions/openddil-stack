@@ -163,13 +163,15 @@ def test_schema_hcl_matches_for_the_17_tables_and_the_two_new_ones():
         assert 'column "%s"' % c in registry
 
 
-def test_hcl_tables_with_the_pair_are_the_17_plus_failure_episodes():
+def test_hcl_tables_with_the_pair_are_the_17_plus_failure_episodes_and_the_declaration_history():
+    # asset_declaration_history is store-only: replaced records as they stood,
+    # with no label columns and no trigger, published to nobody.
     src = HCL.read_text(encoding="utf-8")
     carriers = set()
     for m in re.finditer(r'^table "(\w+)" \{\n(.*?)^\}\n', src, re.S | re.M):
         if 'column "originator_nation"' in m.group(2) and 'column "releasable_to"' in m.group(2):
             carriers.add(m.group(1))
-    assert carriers == set(TABLES) | {"failure_episodes"}
+    assert carriers == set(TABLES) | {"failure_episodes", "asset_declaration_history"}
 
 
 def test_failure_episodes_hcl_keeps_its_own_label_columns_and_checks():
