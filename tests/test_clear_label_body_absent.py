@@ -418,10 +418,14 @@ def _put(table: str, id_: str, key=None, body=None) -> str:
             % (lbv._lit(id_), lbv._lit(key), "NULL" if body is None else lbv._jb(body)))
 
 
-def _fixture() -> list[str]:
-    lines = [lbv._policy(lbv.POLICY_2, TWO_DIM)]
+def _fixture(held: bool = True) -> list[str]:
+    """nb1 and nb2 as an earlier trigger left them. 20261203000000's trigger no
+    longer raises label_body_absent and keeps a refused: key as given, so they
+    are written with the sentinel."""
+    sentinel = "refused:label_body_absent"
+    lines = [lbv._policy(lbv.POLICY_2, TWO_DIM, held=held)]
     for t in PK:
-        lines += [_put(t, "nb1"), _put(t, "nb2"),
+        lines += [_put(t, "nb1", sentinel), _put(t, "nb2", sentinel),
                   _put(t, "other", GOOD_KEY, OTHER_BODY),
                   _put(t, "good", GOOD_KEY, GOOD_BODY)]
     return lines
@@ -483,21 +487,24 @@ def test_pg_update_under_a_nation_only_policy_keys_exactly_the_refused_rows():
 
 
 @requires_pg
-def test_pg_update_under_a_two_dimension_declaration():
-    # Without label_policy_held the rows are refused again (why the script
-    # refuses there); with it they are keyed lk1 from the nation pair.
+def test_pg_update_under_a_two_dimension_declaration_keys_from_the_nation_pair():
     rows = lbv._run("\n".join(
-        _fixture() + _counts("n") + _clear_all() + _counts("after")
-        + [lbv._refusals("r"), lbv._tag("held", "to_regclass('public.label_policy_held') IS NOT NULL")]
+        _fixture() + _counts("n") + _clear_all() + _counts("after") + [lbv._refusals("r")]
         + [lbv._tag("chk_" + t, "(SELECT count(*) FROM %s WHERE label_key LIKE 'lk1:%%')" % t) for t in PK]))
-    held = rows["held"] == [["true"]]
     for t in PK:
         assert rows["n_" + t] == [["2"]]
-        if held:
-            assert rows["after_" + t] == [["0"]]
-            assert rows["chk_" + t] == [["2"]]
-        else:
-            assert rows["after_" + t] == [["2"]]
-    if not held:
-        absent = [r for r in rows["r"] if r[1] == "label_body_absent"]
-        assert absent and all(int(r[3]) >= 2 + 2 for r in absent)  # counted again by the clear
+        assert rows["after_" + t] == [["0"]]
+        assert rows["chk_" + t] == [["2"]]
+    assert not [r for r in rows["r"] if r[1] == "label_body_absent"]
+
+
+@requires_pg
+def test_pg_update_before_label_policy_held_is_refused_again():
+    # Why the script refuses to write there.
+    rows = lbv._run("\n".join(
+        _fixture(held=False) + _counts("n") + _clear_all() + _counts("after") + [lbv._refusals("r")]),
+        upto=lbv.MIGRATION)
+    for t in PK:
+        assert rows["n_" + t] == rows["after_" + t] == [["2"]]
+    assert sorted(r for r in rows["r"] if r[1] == "label_body_absent") == [
+        [t, "label_body_absent", "", "2"] for t in sorted(PK)]
