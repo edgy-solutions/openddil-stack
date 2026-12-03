@@ -16,7 +16,9 @@ SOURCES (each can label a record; only the first two can state a dimension)
                                  with --site-dims-read (Part B rolled and HELD at
                                  this tier); without it every dimension is
                                  cannot_state. An exemption and a withdrawn
-                                 record are not listed.
+                                 record are not listed. One that covers only
+                                 logistics or spares records is
+                                 dims_not_carried with the flag.
     file assets row, file default   /ontology/releasability.yaml in the pods that
                                  mount it. cannot_state.
     sidecar rule or override     DIS_NATION_RULES in the ingest Deployment. An
@@ -36,6 +38,9 @@ VERDICTS, one line per declaration and dimension that is not stated:
     malformed          the wrong shape for the dimension's type.
     cannot_state       the source has no way to state a dimension.
     undeclared_key     dims holds a key the policy does not declare.
+    dims_not_carried   a site declaration that covers only logistics or spares
+                       records, which carry no dimension: nation alone decides
+                       them. It is listed, not skipped, and it counts for exit 1.
 Each line is source, id, dimension, verdict, owner, date (TAB-separated). No
 nation, holder or vocabulary value is printed or written, and no raw dims.
 
@@ -89,7 +94,9 @@ EXIT_SOME = 1
 
 STATED, NO_VALUE, OUT_OF_VOCAB = "stated", "no_value", "out_of_vocabulary"
 MALFORMED, CANNOT_STATE, UNDECLARED = "malformed", "cannot_state", "undeclared_key"
-VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED)
+NOT_CARRIED = "dims_not_carried"
+VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED, NOT_CARRIED)
+RECORDS = frozenset({"entity", "logistics", "spares"})  # site_declaration.records
 
 SOURCES = ("asset_declaration", "site_declaration", "file_assets_row",
            "file_default", "sidecar", "sim_defaults")
@@ -192,7 +199,7 @@ class ReadKube(bf.Kube):
 # --------------------------------------------------------------------------
 
 TABLES = ("asset_declaration", "site_declaration")
-END7 = "SELECT 'end', '', '', '', '', '', ''"
+END8 = "SELECT 'end', '', '', '', '', '', '', ''"
 SHAPE_SQL = (
     "SELECT 'tbl', t, (to_regclass('public.' || t) IS NOT NULL)::text "
     "FROM unnest(ARRAY['asset_declaration', 'site_declaration']) AS t "
@@ -212,16 +219,18 @@ def count_sql(table: str) -> str:
 
 def census_sql(site_table: bool, site_dims: bool) -> str:
     """Every census row, one statement. Columns: tag, id, kind, status, owner,
-    date, dims (text, empty for NULL). Site dims are selected only when asked."""
+    date, dims (text, empty for NULL), records (comma-joined). Site dims and
+    records are selected only when asked."""
     parts = ["(SELECT 'asset', asset_id, '', '', coalesce(declared_by, ''), "
-             "coalesce(declared_at::text, ''), coalesce(dims::text, '') "
+             "coalesce(declared_at::text, ''), coalesce(dims::text, ''), '' "
              "FROM asset_declaration ORDER BY asset_id)"]
     if site_table:
-        dims = "coalesce(dims::text, '')" if site_dims else "''"
+        dims = ("coalesce(dims::text, ''), coalesce(array_to_string(records, ','), '')"
+                if site_dims else "'', ''")
         parts.append("(SELECT 'site', declaration_id, kind, status, coalesce(declared_by, ''), "
                      f"coalesce(declared_at::text, ''), {dims} "
                      "FROM site_declaration ORDER BY declaration_id)")
-    parts.append(END7)
+    parts.append(END8)
     return " UNION ALL ".join(parts)
 
 
@@ -262,6 +271,8 @@ def read_shape(kube: ReadKube, site_dims_read: bool) -> dict:
         raise Refusal("asset_declaration: no such table")
     need = {"asset_declaration": {"asset_id", "declared_by", "declared_at"},
             "site_declaration": {"declaration_id", "kind", "status", "declared_by", "declared_at"}}
+    if site_dims_read:
+        need["site_declaration"].add("records")
     for t in TABLES:
         if tbl[t] and need[t] - cols.get(t, set()):
             raise Refusal(f"{t}: missing column(s) " + ", ".join(sorted(need[t] - cols.get(t, set()))))
@@ -296,7 +307,7 @@ def _dims_of(text: str, what: str):
 def store_declarations(rows: list[list[str]]) -> tuple[list[dict], dict]:
     """(declarations to judge, {excluded kind: n}) from census rows."""
     decls, excluded = [], {"exemption": 0, "withdrawn": 0}
-    for tag, id_, kind, status, owner, date, dims in rows:
+    for tag, id_, kind, status, owner, date, dims, records in rows:
         if tag == "asset":
             decls.append({"source": "asset_declaration", "id": id_, "owner": owner, "date": date,
                           "can_state": True, "dims": _dims_of(dims, "asset_declaration " + id_)})
@@ -308,8 +319,12 @@ def store_declarations(rows: list[list[str]]) -> tuple[list[dict], dict]:
             elif kind == "exemption":
                 excluded["exemption"] += 1
             else:
+                recs = set(records.split(",")) if records else set()
+                if recs - RECORDS:
+                    raise Refusal("site_declaration: a record type outside the design")
                 decls.append({"source": "site_declaration", "id": id_, "owner": owner, "date": date,
-                              "can_state": None, "dims": _dims_of(dims, "site_declaration " + id_)})
+                              "can_state": None, "records": recs,
+                              "dims": _dims_of(dims, "site_declaration " + id_)})
         else:
             raise Refusal("census: an unexpected row tag")
     return decls, excluded
@@ -591,9 +606,14 @@ def judge(decls: list[dict], policy, site_dims_read: bool) -> list[dict]:
         can = d["can_state"]
         if can is None:
             can = site_dims_read
+        # Only an entity record carries a dimension (spec Part C1).
+        judged_site = d["can_state"] is None and can
+        if judged_site and not d["records"]:
+            raise Refusal("site_declaration: a site or rule with no record type")
+        not_carried = judged_site and "entity" not in d["records"]
         base = {"source": d["source"], "id": d["id"], "owner": d["owner"], "date": d["date"]}
         for dim in dims_list:
-            v = judge_dimension(dim, d["dims"]) if can else CANNOT_STATE
+            v = NOT_CARRIED if not_carried else judge_dimension(dim, d["dims"]) if can else CANNOT_STATE
             out.append({**base, "dimension": dim.name, "verdict": v})
         if can:
             for k in undeclared_keys(policy, d["dims"]):
@@ -692,7 +712,7 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None)
     tables = ["asset_declaration"] + (["site_declaration"] if shape["site_table"] else [])
     before = read_counts(kube, tables)
     rows = store_read(kube, census_sql(shape["site_table"], site_dims_read and shape["site_dims_column"]),
-                      7, "census")
+                      8, "census")
     decls, excluded = store_declarations(rows)
     legacy = read_legacy(kube)
     after = read_counts(kube, tables)
