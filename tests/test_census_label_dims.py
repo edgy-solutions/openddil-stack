@@ -112,11 +112,12 @@ FILES = {"/ontology/releasability.yaml": json.dumps(FILE_DOC), "/cfg/sim.yaml": 
 
 
 def asset(id_, dims=None, by="owner-1", at="2026-02-01 00:00:00+00"):
-    return ["asset", id_, "", "", by, at, "" if dims is None else json.dumps(dims)]
+    return ["asset", id_, "", "", by, at, "" if dims is None else json.dumps(dims), ""]
 
 
-def site(id_, dims=None, kind="site", status="active", by="owner-2", at="2026-03-01 00:00:00+00"):
-    return ["site", id_, kind, status, by, at, "" if dims is None else json.dumps(dims)]
+def site(id_, dims=None, kind="site", status="active", by="owner-2", at="2026-03-01 00:00:00+00",
+         records="entity"):
+    return ["site", id_, kind, status, by, at, "" if dims is None else json.dumps(dims), records]
 
 
 class Fake:
@@ -124,10 +125,11 @@ class Fake:
     site_declaration exists and `site_cols` its columns."""
 
     def __init__(self, rows=(), deployments=(), files=None, site_table=False, site_dims_col=True,
-                 asset_dims_col=True, drift=0, guard_rc=0, fail=None, psql_out=None):
+                 asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None):
         self.rows, self.deployments = list(rows), list(deployments)
         self.files = dict(FILES if files is None else files)
         self.site_table, self.site_dims_col, self.asset_dims_col = site_table, site_dims_col, asset_dims_col
+        self.records_col = records_col
         self.drift, self.guard_rc, self.fail, self.psql_out = drift, guard_rc, fail, psql_out
         self.calls: list[list[str]] = []
         self.counts_seen: dict[str, int] = {}
@@ -163,7 +165,7 @@ class Fake:
                 lines.append(f"col\tasset_declaration\t{c}")
             if self.site_table:
                 for c in ("declaration_id", "kind", "status", "declared_by", "declared_at") + \
-                        (("dims",) if self.site_dims_col else ()):
+                        (("dims",) if self.site_dims_col else ()) + (("records",) if self.records_col else ()):
                     lines.append(f"col\tsite_declaration\t{c}")
             return _cp("\n".join(lines + ["end\t\t"]) + "\n")
         if "'count'" in sql:
@@ -174,7 +176,7 @@ class Fake:
             self.counts_seen[table] = seen + 1
             return _cp(f"count\t{n + (self.drift if seen else 0)}\t\nend\t\t\n")
         assert "'asset'" in sql, sql
-        return _cp("".join("\t".join(r) + "\n" for r in self.rows) + "end\t\t\t\t\t\t\n")
+        return _cp("".join("\t".join(r) + "\n" for r in self.rows) + "end" + "\t" * 7 + "\n")
 
 
 ARGS = ["-n", "ns-a", "--pod", "pod-0"]
@@ -349,7 +351,45 @@ def test_a_site_declaration_stating_the_value_is_cannot_state_without_the_flag_a
 
 def test_without_the_flag_the_site_dims_are_not_even_selected():
     assert "dims" not in cd.census_sql(True, False).split("FROM site_declaration")[0].split("'site'")[1]
+    assert "records" not in cd.census_sql(True, False)
     assert "coalesce(dims::text" in cd.census_sql(True, True).split("'site'")[1]
+    assert "array_to_string(records" in cd.census_sql(True, True).split("'site'")[1]
+
+
+@pytest.mark.parametrize("records", ["logistics", "spares", "logistics,spares"])
+@pytest.mark.parametrize("kind", ["site", "rule"])
+def test_a_declaration_for_logistics_or_spares_only_is_listed_as_dims_not_carried(
+        tmp_path, pol, capsys, records, kind):
+    rows = [asset("a1", {"data_rights_holder": ["H1"]}), site("sd:l", None, kind=kind, records=records)]
+    code, out, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 1  # listed, not skipped: whether this alone may exit 0 is not decided
+    assert listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "dims_not_carried")]
+    r = result_json(out)
+    assert r["counts_by_verdict"] == {"dims_not_carried": 1, "stated": 1}
+    assert r["sources"]["site_declaration"]["declarations"] == 1
+
+
+def test_dims_not_carried_is_the_verdict_whatever_the_row_holds_and_an_undeclared_key_still_shows(
+        tmp_path, pol, capsys):
+    rows = [site("sd:1", {"data_rights_holder": ["H1"], "colour": ["x"]}, records="spares")]
+    code, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 1 and sorted(listed(so)) == [
+        ("site_declaration", "sd:1", "colour", "undeclared_key"),
+        ("site_declaration", "sd:1", "data_rights_holder", "dims_not_carried")]
+
+
+def test_one_entity_record_beside_the_others_is_judged_by_its_dims(tmp_path, pol, capsys):
+    rows = [site("sd:1", None, records="entity,logistics"),
+            site("sd:2", {"data_rights_holder": []}, records="logistics,entity")]
+    _, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert listed(so) == [("site_declaration", "sd:1", "data_rights_holder", "no_value")]
+
+
+def test_without_the_flag_a_logistics_declaration_stays_cannot_state(tmp_path, pol, capsys):
+    # the records are not selected without the flag, so the column may be absent
+    rows = [site("sd:l", None, records="")]
+    code, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True, records_col=False), capsys=capsys)
+    assert code == 1 and listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "cannot_state")]
 
 
 def test_with_the_flag_a_site_declaration_is_judged_like_an_asset_declaration(tmp_path, pol, capsys):
@@ -469,6 +509,17 @@ def test_rules_that_are_not_json_or_two_different_rule_sets_are_exit_3(tmp_path,
 
 def test_site_declaration_row_outside_the_design_is_exit_3(tmp_path, pol, capsys):
     _refused(tmp_path, pol, Fake([site("s", None, kind="other")], site_table=True), capsys, needle="site_declaration")
+
+
+@pytest.mark.parametrize("records", ["", "parts", "logistics,parts"])
+def test_with_the_flag_records_outside_the_design_are_exit_3(tmp_path, pol, capsys, records):
+    _refused(tmp_path, pol, Fake([site("s", None, records=records)], site_table=True), capsys,
+             "--site-dims-read", needle="record")
+
+
+def test_with_the_flag_a_site_table_with_no_records_column_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake([], site_table=True, records_col=False), capsys,
+             "--site-dims-read", needle="records")
 
 
 @pytest.mark.parametrize("flags", [[], ["--policy", "p"], ["--out", "o"]])
@@ -753,7 +804,7 @@ def _asset_row(id_: str, dims: dict | None) -> str:
             f"VALUES ({lbv._lit(id_)}, 'u', 'ATL', ARRAY['BDR']::text[], 'owner-1', now(), 'declare', 'e1', 'edge', {vals});")
 
 
-def _site_row(id_: str, kind="site", status="active", dims: dict | None = None) -> str:
+def _site_row(id_: str, kind="site", status="active", dims: dict | None = None, records="entity") -> str:
     d = "NULL" if dims is None else lbv._jb(dims)
     under = "NULL" if dims is None else "'example'"
     if kind == "exemption":
@@ -764,7 +815,7 @@ def _site_row(id_: str, kind="site", status="active", dims: dict | None = None) 
     return ("INSERT INTO site_declaration (declaration_id, kind, scope_kind, scope_id, records, match, "
             "originator_nation, releasable_to, declared_by, declared_at, declared_role, reason, status, "
             "edge_id, owning_tier, dims, declared_under) "
-            f"VALUES ({lbv._lit(id_)}, {lbv._lit(kind)}, 'edge', 'e1', ARRAY['entity']::text[], "
+            f"VALUES ({lbv._lit(id_)}, {lbv._lit(kind)}, 'edge', 'e1', string_to_array({lbv._lit(records)}, ','), "
             f"{'NULL' if kind == 'site' else chr(39) + '{}' + chr(39) + '::jsonb'}, 'ATL', ARRAY[]::text[], "
             f"'owner-2', now(), 'supervisor', 'r', {lbv._lit(status)}, 'e1', 'edge', {d}, {under});")
 
@@ -782,13 +833,15 @@ PG_SITES = [("ps_site", "site", "active", {"data_rights_holder": ["H1"]}),
             ("ps_rule_empty", "rule", "active", {"data_rights_holder": []}),
             ("ps_rule_none", "rule", "active", None),
             ("ps_withdrawn", "site", "withdrawn", {"data_rights_holder": ["H1"]}),
-            ("ps_exempt", "exemption", "active", None)]
+            ("ps_exempt", "exemption", "active", None),
+            ("ps_logistics", "site", "active", None, "logistics,spares"),
+            ("ps_both", "site", "active", None, "entity,logistics")]
 
 
 def _pg_setup() -> str:
     lines = [SITE_TABLE]
     lines += [_asset_row(i, d) for i, d in PG_ASSETS.items()]
-    lines += [_site_row(i, k, s, d) for i, k, s, d in PG_SITES]
+    lines += [_site_row(*r) for r in PG_SITES]
     return "\n".join(lines)
 
 
@@ -834,7 +887,7 @@ def test_pg_shape_and_counts_from_the_real_tables(pg_reads):
 
 
 def _judged(reads, key, policy, flag):
-    decls, excluded = cd.store_declarations(cd.parse_rows(reads[key], 7, "census"))
+    decls, excluded = cd.store_declarations(cd.parse_rows(reads[key], 8, "census"))
     return {(j["source"], j["id"], j["dimension"]): j["verdict"] for j in cd.judge(decls, policy, flag)}, excluded
 
 
@@ -853,6 +906,7 @@ def test_pg_real_rows_give_the_verdicts_of_checks_1_to_5(pg_reads, pol):
     s = "site_declaration"
     assert got[(s, "ps_site", d)] == "stated" and got[(s, "ps_rule_empty", d)] == "stated"
     assert got[(s, "ps_rule_none", d)] == "no_value"
+    assert got[(s, "ps_logistics", d)] == "dims_not_carried" and got[(s, "ps_both", d)] == "no_value"
     assert not any(k[1] in ("ps_withdrawn", "ps_exempt") for k in got)
     assert excluded == {"exemption": 1, "withdrawn": 1}
     noflag, _ = _judged(pg_reads, "census_noflag", policy, False)
@@ -922,5 +976,6 @@ def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys)
         assert result_json(out)["row_counts"] == {"before": counts, "after": counts, "changed": []}
         assert ("asset_declaration", "pa_null", "data_rights_holder", "no_value") in listed(so)
         assert ("site_declaration", "ps_rule_none", "data_rights_holder", "no_value") in listed(so)
+        assert ("site_declaration", "ps_logistics", "data_rights_holder", "dims_not_carried") in listed(so)
     finally:
         _psql_at(admin, f"DROP DATABASE IF EXISTS {name}")
