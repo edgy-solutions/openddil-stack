@@ -15,6 +15,12 @@ name: Schema checks
 #      cross-file consistency (e.g. dropping a column added in a later
 #      migration).
 #
+#   2b. Atlas failed apply and retry (tests-atlas/) — the chart's own Atlas
+#      image applies the label key migration while a reader holds a lock on
+#      one of its tables, then again after the lock is released. It records
+#      what Atlas leaves and checks that a retry, as the hub Job makes it,
+#      completes the file.
+#
 #   3. Lint — squawk, the open-source Postgres migration linter, over only
 #      the migrations a pull request adds (against the base branch). Blocking:
 #      a finding in a new migration is fixed in that migration. The
@@ -39,12 +45,14 @@ on:
     paths:
       - "schema/**"
       - "tests/**"
+      - "tests-atlas/**"
       - ".github/workflows/schema-checks.yml"
   pull_request:
     branches: [ "main" ]
     paths:
       - "schema/**"
       - "tests/**"
+      - "tests-atlas/**"
       - ".github/workflows/schema-checks.yml"
   workflow_dispatch:
 
@@ -150,6 +158,64 @@ jobs:
           atlas migrate validate \
             --dir file://schema/migrations \
             --dev-url "postgres://ci:ci@localhost:5432/ci?sslmode=disable"
+
+  atlas-retry:
+    name: atlas failed apply and retry (postgres ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: [ "17", "15" ]
+    # Its own Postgres service: the test creates and drops its own databases.
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci -d ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      OPENDDIL_TEST_PG_DSN: postgresql://ci:ci@localhost:5432/ci
+      # The image the chart runs (openddil-helm, utilities.atlas). Change both
+      # together; ariga/setup-atlas would install a different version.
+      ATLAS_IMAGE: arigaio/atlas:0.32.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install pytest
+        run: pip install pytest
+      - name: psql client of the matrix version
+        env:
+          PG_MAJOR: ${{ matrix.postgres }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends "postgresql-client-$PG_MAJOR"
+          echo "/usr/lib/postgresql/$PG_MAJOR/bin" >> "$GITHUB_PATH"
+      - name: Pull the Atlas image
+        run: docker pull "$ATLAS_IMAGE"
+      - name: Run the test (no skips allowed)
+        run: pytest tests-atlas/ -v -rs --junitxml=pytest-results.xml
+      - name: Fail on skipped tests
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pytest-results.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          skipped = sum(int(s.get("skipped", 0)) for s in suites)
+          print(f"skipped={skipped}")
+          raise SystemExit(1 if skipped else 0)
+          PY
 
   squawk:
     name: squawk (migrations this PR adds)
