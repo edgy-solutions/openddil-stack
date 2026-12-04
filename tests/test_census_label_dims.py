@@ -125,7 +125,13 @@ class Fake:
     site_declaration exists and `site_cols` its columns."""
 
     def __init__(self, rows=(), deployments=(), files=None, site_table=False, site_dims_col=True,
-                 asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None):
+                 asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None,
+                 nb_tables=None, nb_policy=None, nb_policy_table=None):
+        # nb_tables: {table: {"label": bool, "rows": n, "no_body": n, "body": n}}; absent = no such table
+        self.nb_tables = dict(nb_tables or {})
+        self.nb_policy = nb_policy
+        self.nb_policy_table = (nb_policy is not None) if nb_policy_table is None else nb_policy_table
+        self.nb_sql: list[str] = []
         self.rows, self.deployments = list(rows), list(deployments)
         self.files = dict(FILES if files is None else files)
         self.site_table, self.site_dims_col, self.asset_dims_col = site_table, site_dims_col, asset_dims_col
@@ -154,11 +160,33 @@ class Fake:
             return _cp(self.files[path])
         return self._psql(argv[-1])
 
+    def _nb(self, sql):
+        if "'nb_tbl'" in sql:
+            lines = [f"nb_tbl\t{t}\t{'true' if t in self.nb_tables else 'false'}\t\t"
+                     for t in cd.LABELLED_TABLES]
+            lines += [f"nb_col\t{t}\tlabel\t\t" for t, v in self.nb_tables.items() if v.get("label")]
+            lines.append(f"nb_pol_tbl\t\t{'true' if self.nb_policy_table else 'false'}\t\t")
+            return _cp("\n".join(lines + ["end\t\t\t\t"]) + "\n")
+        lines = []
+        for t, v in self.nb_tables.items():
+            assert f"'{t}'" in sql, t
+            if v.get("label"):
+                body = str(v.get("body", 0)) if self.nb_policy_table else ""
+                lines.append(f"nb_cnt\t{t}\t{v['rows']}\t{v['no_body']}\t{body}")
+            else:
+                lines.append(f"nb_cnt\t{t}\t{v['rows']}\t\t")
+        if self.nb_policy_table and self.nb_policy is not None:
+            lines.append(f"nb_pol\t{self.nb_policy}\t\t\t")
+        return _cp("\n".join(lines + ["end\t\t\t\t"]) + "\n")
+
     def _psql(self, sql):
         if self.fail == "psql":
             return _cp("", 1, "psql boom")
         if self.psql_out is not None:
             return _cp(self.psql_out)
+        if "'nb_tbl'" in sql or "'nb_cnt'" in sql or "'nb_pol'" in sql:
+            self.nb_sql.append(sql)
+            return self._nb(sql)
         if "information_schema.columns" in sql:
             lines = [f"tbl\tasset_declaration\ttrue", f"tbl\tsite_declaration\t{'true' if self.site_table else 'false'}"]
             for c in ("asset_id", "declared_by", "declared_at") + (("dims",) if self.asset_dims_col else ()):
@@ -566,7 +594,7 @@ def test_every_store_read_runs_inside_the_wrapper_and_counts_are_their_own_trans
         assert c[-1].count("BEGIN") == 1 and c[-1].count("COMMIT") == 1
         assert not re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|COPY)\b", c[-1])
     kinds = ["count" if "'count'" in c[-1] else "census" if "'asset'" in c[-1] else "shape" for c in psql]
-    assert kinds == ["shape", "count", "count", "census", "count", "count"]
+    assert kinds == ["shape", "count", "count", "census", "shape", "count", "count"]  # + the no-body shape read
     assert kinds.count("census") == 1
     assert "FROM asset_declaration" in psql[3][-1] and "FROM site_declaration" in psql[3][-1]
 
@@ -673,7 +701,7 @@ def test_unsafe_key_names_and_control_characters_are_not_echoed(tmp_path, pol, c
     rows = [asset("A1", {"Not A Name\x1bATL": ["x"]}, by="who\x1b[31mATL")]
     code, out, so, _ = go(tmp_path, pol, Fake(rows), capsys=capsys)
     assert ("asset_declaration", "A1", "<invalid-name>", "undeclared_key") in listed(so)
-    assert all(len(l.split("\t")) in (6, 4, 5) for l in so.splitlines() if l)
+    assert all(len(l.split("\t")) in (6, 4, 5, 7) for l in so.splitlines() if l)
 
 
 def test_the_two_files_hold_the_policy_the_flag_the_counts_and_the_list(tmp_path, pol, capsys):
@@ -716,6 +744,233 @@ def test_docstring_and_line_endings():
         assert phrase in doc, phrase
     assert b"\r" not in SCRIPT.read_bytes()
     assert b"\r" not in Path(__file__).read_bytes()
+
+
+
+
+# ---------------------------------------------------------------------------
+# SPEC F: the signed accepted list (C-1) and the no-body counts (C-3)
+# ---------------------------------------------------------------------------
+
+ACCEPTED_FILE = TESTS / "accepted" / "accepted-logistics-spares.json"
+SIGNER = "signer-qx-test"
+LOGISTICS_TABLES = ["asset_logistics_status", "asset_fielding"]
+
+
+def _accepted(tmp_path: Path, tables=None, name="accepted.json", **over) -> Path:
+    body = {"signed_by": SIGNER, "signed_at": "2026-12-03",
+            "tables": LOGISTICS_TABLES if tables is None else tables}
+    body.update(over)
+    p = tmp_path / name
+    p.write_text(json.dumps({"accepted_nation_only": body}), encoding="utf-8")
+    return p
+
+
+def _go_accepted(tmp_path, pol, rows, lst, capsys, *extra):
+    return go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read",
+              "--accepted-list", str(lst), *extra, capsys=capsys)
+
+
+def test_the_committed_accepted_list_fixture_loads():
+    tables, sha = cd.load_accepted_list(str(ACCEPTED_FILE))
+    assert tables == {"asset_logistics_status", "asset_fielding", "parts_availability"}
+    assert re.fullmatch(r"[0-9a-f]{64}", sha)
+
+
+@pytest.mark.parametrize("make,reason", [
+    ("missing", "accepted_list_unreadable"),
+    ("notjson", "accepted_list_unreadable"),
+    ("extra_key", "accepted_list_malformed"),
+    ("wrong_type", "accepted_list_malformed"),
+    ("empty_tables", "accepted_list_malformed"),
+    ("dup_tables", "accepted_list_malformed"),
+    ("bad_date", "accepted_list_malformed"),
+    ("unsigned_by", "accepted_list_unsigned"),
+    ("unsigned_at", "accepted_list_unsigned"),
+    ("unknown", "accepted_list_unknown_table"),
+    ("forbidden_cm", "accepted_list_forbidden_table"),
+    ("forbidden_events", "accepted_list_forbidden_table"),
+    ("forbidden_failure", "accepted_list_forbidden_table"),
+])
+def test_each_accepted_list_refusal_is_exit_3_with_its_reason_and_writes_nothing(
+        tmp_path, pol, capsys, make, reason):
+    d = tmp_path / "lists"
+    d.mkdir()
+    lst = d / "a.json"
+    if make == "notjson":
+        lst.write_text("{nope", encoding="utf-8")
+    elif make != "missing":
+        body = {"signed_by": SIGNER, "signed_at": "2026-12-03", "tables": ["asset_fielding"]}
+        doc = {"accepted_nation_only": body}
+        if make == "extra_key":
+            body["note"] = "x"
+        elif make == "wrong_type":
+            body["tables"] = "asset_fielding"
+        elif make == "empty_tables":
+            body["tables"] = []
+        elif make == "dup_tables":
+            body["tables"] = ["asset_fielding", "asset_fielding"]
+        elif make == "bad_date":
+            body["signed_at"] = "03/12/2026"
+        elif make == "unsigned_by":
+            body["signed_by"] = "  "
+        elif make == "unsigned_at":
+            body["signed_at"] = ""
+        elif make == "unknown":
+            body["tables"] = ["not_a_labelled_table"]
+        elif make == "forbidden_cm":
+            body["tables"] = ["asset_fielding", "asset_cm_state"]
+        elif make == "forbidden_events":
+            body["tables"] = ["tactical_events"]
+        elif make == "forbidden_failure":
+            body["tables"] = ["failure_episodes"]
+        lst.write_text(json.dumps(doc), encoding="utf-8")
+    fake = Fake([asset("A1")], site_table=True)
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert code == 3 and reason in err and "REFUSED" in err
+    assert not out.exists()
+    assert SIGNER not in so + err
+    assert not any("kubectl" in c or "bash" in c for c in fake.calls)  # before the guard
+
+
+def test_a_logistics_only_declaration_with_both_tables_listed_is_accepted_and_exits_0(tmp_path, pol, capsys):
+    rows = [asset("a1", {"data_rights_holder": ["H1"]}), site("sd:l", None, records="logistics")]
+    code, out, so, _ = _go_accepted(tmp_path, pol, rows, _accepted(tmp_path), capsys)
+    assert code == 0
+    assert listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "dims_not_carried_accepted")]
+    r = result_json(out)
+    assert r["counts_by_verdict"] == {"dims_not_carried_accepted": 1, "stated": 1}
+    assert [j["verdict"] for j in r["not_stated"]] == ["dims_not_carried_accepted"]  # listed, never hidden
+    import hashlib
+    lst = tmp_path / "accepted.json"
+    assert r["accepted_list"] == {"sha256": hashlib.sha256(lst.read_bytes()).hexdigest(),
+                                  "tables": sorted(LOGISTICS_TABLES)}
+    md = (out / "census.md").read_text(encoding="utf-8")
+    assert r["accepted_list"]["sha256"] in md and "asset_fielding" in md and "dims_not_carried_accepted" in md
+
+
+def test_logistics_and_spares_with_only_the_logistics_tables_listed_stays_dims_not_carried(tmp_path, pol, capsys):
+    rows = [site("sd:ls", None, records="logistics,spares")]
+    code, _, so, _ = _go_accepted(tmp_path, pol, rows, _accepted(tmp_path), capsys)
+    assert code == 1
+    assert listed(so) == [("site_declaration", "sd:ls", "data_rights_holder", "dims_not_carried")]
+
+
+def test_a_spares_declaration_is_accepted_when_parts_availability_is_listed(tmp_path, pol, capsys):
+    rows = [site("sd:s", None, records="spares")]
+    code, _, so, _ = _go_accepted(tmp_path, pol, rows, _accepted(tmp_path, ["parts_availability"]), capsys)
+    assert code == 0 and listed(so)[0][3] == "dims_not_carried_accepted"
+
+
+def test_without_the_flag_the_verdict_and_exit_are_today_s(tmp_path, pol, capsys):
+    rows = [site("sd:l", None, records="logistics")]
+    code, out, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 1
+    assert listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "dims_not_carried")]
+    assert result_json(out)["accepted_list"] is None
+    assert "none given" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_the_list_never_excuses_a_gap_other_than_dims_not_carried(tmp_path, pol, capsys):
+    rows = [site("sd:e", None, records="entity"), site("sd:l", None, records="logistics")]
+    code, _, so, _ = _go_accepted(tmp_path, pol, rows, _accepted(tmp_path), capsys)
+    assert code == 1
+    assert sorted(listed(so)) == [("site_declaration", "sd:e", "data_rights_holder", "no_value"),
+                                  ("site_declaration", "sd:l", "data_rights_holder", "dims_not_carried_accepted")]
+
+
+def test_the_list_does_not_change_cannot_state_without_the_site_dims_flag(tmp_path, pol, capsys):
+    rows = [site("sd:l", None, records="")]
+    code, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True, records_col=False),
+                        "--accepted-list", str(_accepted(tmp_path)), capsys=capsys)
+    assert code == 1 and listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "cannot_state")]
+
+
+def test_the_signer_is_never_printed_or_written(tmp_path, pol, capsys):
+    rows = [site("sd:l", None, records="logistics")]
+    code, out, so, err = _go_accepted(tmp_path, pol, rows, _accepted(tmp_path), capsys)
+    text = so + err + (out / "census.json").read_text(encoding="utf-8") + (out / "census.md").read_text(encoding="utf-8")
+    assert code == 0 and SIGNER not in text and "signed_by" not in text and "2026-12-03" not in text
+
+
+# --- no-body counts ---------------------------------------------------------------
+
+def _summary(so, table):
+    for line in so.splitlines():
+        f = line.split("\t")
+        if f[:3] == ["summary", "no_body", table]:
+            return f[3:]
+    raise AssertionError(table)
+
+
+def test_a_store_with_no_label_policy_and_no_tables_reads_absent(tmp_path, pol, capsys):
+    code, out, so, _ = go(tmp_path, pol, Fake([asset("A1", {"data_rights_holder": []})]), capsys=capsys)
+    assert code == 0
+    assert _summary(so, "label_policy") == ["absent"]
+    assert _summary(so, "parts_availability") == ["table_absent", "rows=-", "no_body=-", "body_under_store_id=-"]
+    nb = result_json(out)["no_body"]
+    assert nb["label_policy"] == "absent" and nb["label_policy_id"] is None
+    assert set(nb["tables"]) == set(cd.LABELLED_TABLES) and len(nb["tables"]) == 18
+    assert nb["tables"]["asset_fielding"] == {"state": "table_absent", "rows": None, "no_body": None,
+                                              "body_under_store_id": None}
+
+
+def test_counts_with_a_policy_a_missing_column_and_known_numbers(tmp_path, pol, capsys):
+    pid = "urn:oid:1.3.6.1.4.1.32473.2"
+    tables = {"asset_fielding": {"label": True, "rows": 10, "no_body": 4, "body": 5},
+              "asset_cm_state": {"label": False, "rows": 7},
+              "tactical_events": {"label": True, "rows": 0, "no_body": 0, "body": 0}}
+    fake = Fake([asset("A1", {"data_rights_holder": []})], nb_tables=tables, nb_policy=pid)
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 0  # the counts never change the exit code
+    assert _summary(so, "label_policy") == ["present"]
+    assert _summary(so, "asset_fielding") == ["counted", "rows=10", "no_body=4", "body_under_store_id=5"]
+    assert _summary(so, "asset_cm_state") == ["label_column_absent", "rows=7", "no_body=-", "body_under_store_id=-"]
+    assert _summary(so, "tactical_events") == ["counted", "rows=0", "no_body=0", "body_under_store_id=0"]
+    assert _summary(so, "munition_track")[0] == "table_absent"
+    nb = result_json(out)["no_body"]
+    assert nb["label_policy"] == "present" and nb["label_policy_id"] == pid
+    assert nb["tables"]["asset_fielding"] == {"state": "counted", "rows": 10, "no_body": 4,
+                                              "body_under_store_id": 5}
+    assert nb["tables"]["asset_cm_state"]["state"] == "label_column_absent"
+    assert "label_policy: present" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_a_policy_table_with_no_row_is_absent_and_body_under_store_id_is_a_dash(tmp_path, pol, capsys):
+    tables = {"asset_fielding": {"label": True, "rows": 3, "no_body": 3}}
+    fake = Fake([asset("A1", {"data_rights_holder": []})], nb_tables=tables, nb_policy=None,
+                nb_policy_table=True)
+    _, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert _summary(so, "label_policy") == ["absent"]
+    assert _summary(so, "asset_fielding") == ["counted", "rows=3", "no_body=3", "body_under_store_id=-"]
+
+
+def test_the_no_body_sql_names_only_constant_tables_and_never_writes(tmp_path, pol, capsys):
+    tables = {t: {"label": True, "rows": 1, "no_body": 0, "body": 1} for t in cd.LABELLED_TABLES}
+    fake = Fake([asset("A1", {"data_rights_holder": []})], nb_tables=tables, nb_policy="urn:x")
+    go(tmp_path, pol, fake, capsys=capsys)
+    assert len(fake.nb_sql) == 2
+    allowed = set(cd.LABELLED_TABLES) | {"label_policy"}
+    for sql in fake.nb_sql:
+        assert not re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|COPY)\b", sql, re.I)
+        assert set(re.findall(r"\bFROM (\w+)", sql)) - {"unnest", "information_schema"} <= allowed
+        assert sql.startswith(cd.RO_BEGIN + " ") and sql.endswith(" COMMIT;")
+        for name in re.findall(r"'([a-z_]+)'", sql):
+            assert name in allowed | {"nb_tbl", "nb_col", "nb_pol_tbl", "nb_cnt", "nb_pol", "end", "public",
+                                      "label", "policy"} or name.startswith("public"), name
+    # only counts are selected: no nation, holder, key or body column
+    counts = fake.nb_sql[1]
+    assert "originator_nation" not in counts and "label_key" not in counts and "releasable_to" not in counts
+
+
+def test_the_no_body_read_sits_between_the_census_and_the_after_counts(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")], ALL_DEPS, nb_tables={"asset_fielding": {"label": True, "rows": 1, "no_body": 1}})
+    go(tmp_path, pol, fake, capsys=capsys)
+    sqls = [c[-1] for c in fake.calls if "psql" in c]
+    tags = ["nb" if "'nb_" in q else "census" if "'asset'" in q else "count" if "'count'" in q else "shape"
+            for q in sqls]
+    assert tags == ["shape", "count", "census", "nb", "nb", "count"]
+
 
 
 # ---------------------------------------------------------------------------

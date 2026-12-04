@@ -7,7 +7,7 @@ Activation would withhold the records they cover (ADR-0055 section 1).
 DRAFT-SPEC-label-dims-site-and-census, Part A.
 
     python scripts/census_label_dims.py --policy FILE --helm-dir ../openddil-helm \\
-        -n NS --pod POD [--site-dims-read] --out DIR
+        -n NS --pod POD [--site-dims-read] [--accepted-list FILE] --out DIR
 
 SOURCES (each can label a record; only the first two can state a dimension)
     asset_declaration            id: asset_id. States a dimension in dims.
@@ -40,7 +40,11 @@ VERDICTS, one line per declaration and dimension that is not stated:
     undeclared_key     dims holds a key the policy does not declare.
     dims_not_carried   a site declaration that covers only logistics or spares
                        records, which carry no dimension: nation alone decides
-                       them. It is listed, not skipped, and it counts for exit 1.
+                       them. It is listed, not skipped, and it counts for exit 1, unless the accepted list covers it.
+    dims_not_carried_accepted
+                       the same, when every table the declaration's records reach
+                       (logistics: asset_logistics_status, asset_fielding; spares:
+                       parts_availability) is on --accepted-list. Still listed.
 Each line is source, id, dimension, verdict, owner, date (TAB-separated). No
 nation, holder or vocabulary value is printed or written, and no raw dims.
 
@@ -53,7 +57,21 @@ function that allows only get (deployments, pods) and exec (psql, or cat of a
 file). Secrets are never read. The only writes are census.json and census.md
 under --out, at the end, by temp file and rename.
 
-EXIT CODES: 0 every declaration is stated for every dimension; 1 some are not
+ACCEPTED LIST (C-1). --accepted-list FILE is the project owner's signed list, per
+table: {"accepted_nation_only": {"signed_by", "signed_at", "tables": [...]}}. CM and
+events (asset_cm_state, failure_episodes, tactical_events) may not be on it. It is
+loaded after the policy file and before the cluster guard; a list that is
+unreadable, malformed, unsigned, or names an unknown or forbidden table is a
+refusal. The signer is checked and never printed or written; the sha256 and
+tables are written to census.json and census.md. It excuses dims_not_carried only.
+
+NO-BODY COUNTS (C-3, design 6.7). Always, read only: label_policy present or absent,
+and for each labelled table (17 of migration 20261121000000 plus failure_episodes)
+its state, rows, rows with label IS NULL (no_body) and rows whose label policy is
+the store's (body_under_store_id). Counts only; no nation, holder, key or body
+value is read. They never change the exit code.
+
+EXIT CODES: 0 every declaration is stated for every dimension or dims_not_carried_accepted; 1 some are not
 (the list names each); 3 refused, naming the source (the policy file, an
 unreadable source, asset_declaration.dims absent, --site-dims-read with no
 site_declaration.dims), and no file is written; 78 the cluster guard refused.
@@ -65,6 +83,8 @@ Standard library only (PyYAML is used for a releasability file that is not JSON)
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -95,8 +115,24 @@ EXIT_SOME = 1
 STATED, NO_VALUE, OUT_OF_VOCAB = "stated", "no_value", "out_of_vocabulary"
 MALFORMED, CANNOT_STATE, UNDECLARED = "malformed", "cannot_state", "undeclared_key"
 NOT_CARRIED = "dims_not_carried"
-VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED, NOT_CARRIED)
+NOT_CARRIED_ACCEPTED = "dims_not_carried_accepted"
+VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED, NOT_CARRIED,
+            NOT_CARRIED_ACCEPTED)
 RECORDS = frozenset({"entity", "logistics", "spares"})  # site_declaration.records
+# Which tables a site declaration's record types reach. This is the census's own
+# mapping (lane 03, 4 December) and is not yet in a design.
+RECORD_TABLES = {"logistics": ("asset_logistics_status", "asset_fielding"),
+                 "spares": ("parts_availability",)}
+
+# The labelled tables: the 17 of migration 20261121000000, plus failure_episodes.
+LABELLED_TABLES = (
+    "inventory_items", "asset_cm_state", "asset_logistics_status", "telemetry_latest_state",
+    "tactical_events", "asset_telemetry_windows", "parts_availability", "asset_capability_state",
+    "asset_element_telemetry", "asset_element_state", "intake_records", "effector_launch",
+    "effector_resupply", "munition_track", "asset_declaration", "asset_correlation",
+    "asset_fielding", "failure_episodes")
+# CM and events may not be on the accepted list (project owner, C-1).
+ACCEPT_FORBIDDEN = ("asset_cm_state", "failure_episodes", "tactical_events")
 
 SOURCES = ("asset_declaration", "site_declaration", "file_assets_row",
            "file_default", "sidecar", "sim_defaults")
@@ -293,6 +329,81 @@ def read_counts(kube: ReadKube, tables: list[str]) -> dict:
             raise Refusal(f"{t} row count: unexpected result")
         out[t] = int(rows[0][1])
     return out
+
+
+def _in_list(names) -> str:
+    return ", ".join(f"'{n}'" for n in names)  # constant table names only, never input
+
+
+def no_body_shape_sql() -> str:
+    """Read 1 of 2: which labelled tables exist, which have a label column, and
+    whether label_policy exists. Names come from LABELLED_TABLES only."""
+    return (
+        "SELECT 'nb_tbl', t, (to_regclass('public.' || t) IS NOT NULL)::text, '', '' "
+        f"FROM unnest(ARRAY[{_in_list(LABELLED_TABLES)}]) AS t "
+        "UNION ALL SELECT 'nb_col', table_name::text, column_name::text, '', '' "
+        "FROM information_schema.columns WHERE table_schema = 'public' "
+        f"AND column_name = 'label' AND table_name IN ({_in_list(LABELLED_TABLES)}) "
+        "UNION ALL SELECT 'nb_pol_tbl', '', (to_regclass('public.label_policy') IS NOT NULL)::text, '', '' "
+        "UNION ALL SELECT 'end', '', '', '', ''")
+
+
+def no_body_counts_sql(existing: list[str], with_label: set, policy_table: bool) -> str:
+    """Read 2 of 2: counts only, for the tables read 1 found. Selects no nation,
+    holder, key or body value."""
+    parts = []
+    for t in existing:
+        if t not in LABELLED_TABLES:
+            raise ValueError(t)
+        if t in with_label:
+            body = ("count(*) FILTER (WHERE label->>'policy' = "
+                    "(SELECT policy_id FROM label_policy LIMIT 1))::text") if policy_table else "''"
+            parts.append(f"(SELECT 'nb_cnt', '{t}', count(*)::text, "
+                         f"count(*) FILTER (WHERE label IS NULL)::text, {body} FROM {t})")
+        else:
+            parts.append(f"(SELECT 'nb_cnt', '{t}', count(*)::text, '', '' FROM {t})")
+    if policy_table:
+        parts.append("(SELECT 'nb_pol', policy_id::text, '', '', '' FROM label_policy)")
+    parts.append("SELECT 'end', '', '', '', ''")
+    return " UNION ALL ".join(parts)
+
+
+def read_no_body(kube: ReadKube) -> dict:
+    rows = store_read(kube, no_body_shape_sql(), 5, "no-body shape")
+    exists = {a: b == "true" for t, a, b, _c, _d in rows if t == "nb_tbl"}
+    if set(exists) != set(LABELLED_TABLES):
+        raise Refusal("no-body shape: the table list did not come back")
+    with_label = {a for t, a, _b, _c, _d in rows if t == "nb_col"}
+    policy_table = any(t == "nb_pol_tbl" and b == "true" for t, _a, b, _c, _d in rows)
+    existing = [t for t in LABELLED_TABLES if exists[t]]
+    got = (store_read(kube, no_body_counts_sql(existing, with_label, policy_table), 5, "no-body counts")
+           if existing or policy_table else [])
+    pol_ids = [a for t, a, _b, _c, _d in got if t == "nb_pol"]
+    if len(pol_ids) > 1:
+        raise Refusal("label_policy: more than one row")
+    pid = pol_ids[0] if pol_ids else None
+    cnt = {a: (b, c, d) for t, a, b, c, d in got if t == "nb_cnt"}
+    if set(cnt) != set(existing):
+        raise Refusal("no-body counts: the table list did not come back")
+
+    def num(s: str) -> int:
+        if not s.isdigit():
+            raise Refusal("no-body counts: unexpected result")
+        return int(s)
+
+    tables = {}
+    for t in LABELLED_TABLES:
+        if not exists[t]:
+            tables[t] = {"state": "table_absent", "rows": None, "no_body": None,
+                         "body_under_store_id": None}
+        elif t not in with_label:
+            tables[t] = {"state": "label_column_absent", "rows": num(cnt[t][0]), "no_body": None,
+                         "body_under_store_id": None}
+        else:
+            tables[t] = {"state": "counted", "rows": num(cnt[t][0]), "no_body": num(cnt[t][1]),
+                         "body_under_store_id": num(cnt[t][2]) if pid is not None else None}
+    return {"label_policy": "present" if pid is not None else "absent",
+            "label_policy_id": pid, "tables": tables}
 
 
 def _dims_of(text: str, what: str):
@@ -598,8 +709,46 @@ def undeclared_keys(policy, dims) -> list[str]:
     return sorted(set(out))
 
 
-def judge(decls: list[dict], policy, site_dims_read: bool) -> list[dict]:
-    """One judgment per declaration and dimension (plus one per undeclared key)."""
+def load_accepted_list(path: str) -> tuple[frozenset, str]:
+    """(tables, file sha256) of the project owner's signed list (C-1). The signer
+    is checked and never returned, printed or written."""
+    try:
+        raw = pathlib.Path(path).read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        raise Refusal("accepted_list_unreadable: the accepted list is missing or not JSON")
+    bad = Refusal("accepted_list_malformed: expected only "
+                  '{"accepted_nation_only": {"signed_by", "signed_at", "tables"}}')
+    if not isinstance(doc, dict) or set(doc) != {"accepted_nation_only"}:
+        raise bad
+    body = doc["accepted_nation_only"]
+    if not isinstance(body, dict) or set(body) != {"signed_by", "signed_at", "tables"}:
+        raise bad
+    by, at, tables = body["signed_by"], body["signed_at"], body["tables"]
+    if not (isinstance(by, str) and isinstance(at, str) and isinstance(tables, list)
+            and tables and all(isinstance(t, str) for t in tables) and len(set(tables)) == len(tables)):
+        raise bad
+    if not by.strip() or not at.strip():
+        raise Refusal("accepted_list_unsigned: signed_by or signed_at is empty")
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", at):
+            raise ValueError(at)
+        datetime.date.fromisoformat(at)
+    except ValueError:
+        raise bad
+    for t in tables:
+        if t not in LABELLED_TABLES:
+            raise Refusal(f"accepted_list_unknown_table: {clean(t, 64)} is not a labelled table")
+    for t in tables:
+        if t in ACCEPT_FORBIDDEN:
+            raise Refusal(f"accepted_list_forbidden_table: {t} may not be on the accepted list")
+    return frozenset(tables), hashlib.sha256(raw).hexdigest()
+
+
+def judge(decls: list[dict], policy, site_dims_read: bool, accepted: frozenset | None = None) -> list[dict]:
+    """One judgment per declaration and dimension (plus one per undeclared key).
+    With an accepted list, a dims_not_carried whose declaration reaches only
+    listed tables is dims_not_carried_accepted."""
     dims_list = checked_dimensions(policy)
     out = []
     for d in decls:
@@ -611,9 +760,14 @@ def judge(decls: list[dict], policy, site_dims_read: bool) -> list[dict]:
         if judged_site and not d["records"]:
             raise Refusal("site_declaration: a site or rule with no record type")
         not_carried = judged_site and "entity" not in d["records"]
+        nc = NOT_CARRIED
+        if not_carried and accepted is not None:
+            reached = {t for r in d["records"] for t in RECORD_TABLES.get(r, ())}
+            if reached and reached <= accepted:
+                nc = NOT_CARRIED_ACCEPTED
         base = {"source": d["source"], "id": d["id"], "owner": d["owner"], "date": d["date"]}
         for dim in dims_list:
-            v = NOT_CARRIED if not_carried else judge_dimension(dim, d["dims"]) if can else CANNOT_STATE
+            v = nc if not_carried else judge_dimension(dim, d["dims"]) if can else CANNOT_STATE
             out.append({**base, "dimension": dim.name, "verdict": v})
         if can:
             for k in undeclared_keys(policy, d["dims"]):
@@ -635,7 +789,8 @@ def line_of(j: dict) -> str:
 
 
 def build_result(policy, sha: str, site_dims_read: bool, store: dict, judgments: list[dict],
-                 declared: dict, before: dict, after: dict, notes: dict) -> dict:
+                 declared: dict, before: dict, after: dict, notes: dict,
+                 accepted: tuple | None = None, no_body: dict | None = None) -> dict:
     sources = {}
     for s in SOURCES:
         st = store["state"][s]
@@ -657,6 +812,9 @@ def build_result(policy, sha: str, site_dims_read: bool, store: dict, judgments:
         "row_counts": {"before": before, "after": after,
                        "changed": sorted(t for t in before if before[t] != after.get(t))},
         "notes": notes,
+        "accepted_list": (None if accepted is None else
+                          {"sha256": accepted[1], "tables": sorted(accepted[0])}),
+        "no_body": no_body,
     }
 
 
@@ -669,6 +827,9 @@ def result_md(r: dict) -> str:
     for s, v in r["sources"].items():
         verdicts = ", ".join(f"{k} {n}" for k, n in v["verdicts"].items()) or "-"
         lines.append(f"| {s} | {v['state']} | {v['declarations']} | {verdicts} |")
+    al = r.get("accepted_list")
+    lines += ["", "Accepted list (signed, C-1): " + (
+        f"file sha256 `{al['sha256']}`, tables {', '.join(al['tables'])}." if al else "none given.")]
     lines += ["", "Row counts before and after: " + (
         "changed for " + ", ".join(r["row_counts"]["changed"]) if r["row_counts"]["changed"] else "unchanged"),
         "", "## Not stated", ""]
@@ -679,6 +840,14 @@ def result_md(r: dict) -> str:
         lines += ["| " + " | ".join(clean(j[k]).replace("|", "/") for k in
                                     ("source", "id", "dimension", "verdict", "owner", "date")) + " |"
                   for j in r["not_stated"]]
+    nb = r.get("no_body")
+    if nb:
+        lines += ["", "## Rows with no body, per labelled table", "",
+                  f"label_policy: {nb['label_policy']}.", "",
+                  "| table | state | rows | no_body | body_under_store_id |", "|---|---|---|---|---|"]
+        for t, v in nb["tables"].items():
+            lines.append(f"| {t} | {v['state']} | " + " | ".join(
+                "-" if v[k] is None else str(v[k]) for k in ("rows", "no_body", "body_under_store_id")) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -706,7 +875,8 @@ def write_files(out_dir: pathlib.Path, result: dict) -> None:
 # The run
 # --------------------------------------------------------------------------
 
-def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None) -> tuple[dict, int]:
+def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
+               accepted: tuple | None = None) -> tuple[dict, int]:
     out = out or sys.stdout
     shape = read_shape(kube, site_dims_read)
     tables = ["asset_declaration"] + (["site_declaration"] if shape["site_table"] else [])
@@ -714,6 +884,7 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None)
     rows = store_read(kube, census_sql(shape["site_table"], site_dims_read and shape["site_dims_column"]),
                       8, "census")
     decls, excluded = store_declarations(rows)
+    no_body = read_no_body(kube)
     legacy = read_legacy(kube)
     after = read_counts(kube, tables)
 
@@ -724,10 +895,10 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None)
     declared: dict[str, int] = {}
     for d in decls:
         declared[d["source"]] = declared.get(d["source"], 0) + 1
-    judgments = judge(decls, policy, site_dims_read)
+    judgments = judge(decls, policy, site_dims_read, accepted[0] if accepted else None)
     notes = {**legacy["notes"], "site_declarations_left_out": excluded}
     result = build_result(policy, sha, site_dims_read, {"state": state}, judgments, declared,
-                          before, after, notes)
+                          before, after, notes, accepted, no_body)
 
     if not result["dimensions_checked"]:
         out.write("the policy declares no dimension besides nation: nothing to check but undeclared keys\n")
@@ -739,7 +910,13 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None)
         out.write(f"summary\trows\t{t}\tbefore={before[t]}\tafter={after[t]}\n")
     for t in result["row_counts"]["changed"]:
         out.write(f"row count changed during the read: {t} {before[t]} -> {after[t]}\n")
-    return result, (EXIT_SOME if result["not_stated"] else EXIT_OK)
+    for t, v in no_body["tables"].items():
+        dash = lambda x: "-" if x is None else x  # noqa: E731
+        out.write(f"summary\tno_body\t{t}\t{v['state']}\trows={dash(v['rows'])}\t"
+                  f"no_body={dash(v['no_body'])}\tbody_under_store_id={dash(v['body_under_store_id'])}\n")
+    out.write(f"summary\tno_body\tlabel_policy\t{no_body['label_policy']}\n")
+    open_gaps = [j for j in result["not_stated"] if j["verdict"] != NOT_CARRIED_ACCEPTED]
+    return result, (EXIT_SOME if open_gaps else EXIT_OK)
 
 
 def main(argv: list[str] | None = None, run=subprocess.run) -> int:
@@ -753,6 +930,8 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
     ap.add_argument("--user", default="openddil")
     ap.add_argument("--site-dims-read", action="store_true",
                     help="Part B is rolled and HELD at this tier: judge site declarations by their dims")
+    ap.add_argument("--accepted-list", help="the project owner's signed list of tables that may be "
+                    "nation-only (C-1); only dims_not_carried on those tables is accepted")
     ap.add_argument("--out", required=True, help="directory for census.json and census.md")
     args = ap.parse_args(argv)
     try:
@@ -760,11 +939,12 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             policy, sha = lpf.load_policy_file(args.policy)
         except lpf.PolicyFileError as exc:
             raise Refusal(f"policy file: {exc}")
+        accepted = load_accepted_list(args.accepted_list) if args.accepted_list else None
         ctx = run_guard(pathlib.Path(args.helm_dir), run=run)
         if args.context and args.context != ctx:
             raise Refusal(f"--context {args.context} is not the asserted context {ctx}")
         kube = ReadKube(ctx, args.namespace, args.pod, args.db, args.user, run=run)
-        result, code = run_census(kube, policy, sha, args.site_dims_read)
+        result, code = run_census(kube, policy, sha, args.site_dims_read, accepted=accepted)
         write_files(pathlib.Path(args.out), result)
         return code
     except Refusal as r:
