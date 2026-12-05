@@ -8,6 +8,7 @@ DRAFT-SPEC-label-dims-site-and-census, Part A.
 
     python scripts/census_label_dims.py --policy FILE --helm-dir ../openddil-helm \\
         -n NS --pod POD [--site-dims-read] [--accepted-list FILE] --out DIR
+        [--gate --stamp-deployment NAME[/C] --pep-deployment NAME[/C]]
 
 SOURCES (each can label a record; only the first two can state a dimension)
     asset_declaration            id: asset_id. States a dimension in dims.
@@ -57,13 +58,33 @@ function that allows only get (deployments, pods) and exec (psql, or cat of a
 file). Secrets are never read. The only writes are census.json and census.md
 under --out, at the end, by temp file and rename.
 
-ACCEPTED LIST (C-1). --accepted-list FILE is the project owner's signed list, per
-table: {"accepted_nation_only": {"signed_by", "signed_at", "tables": [...]}}. CM and
-events (asset_cm_state, failure_episodes, tactical_events) may not be on it. It is
+ACCEPTED LIST (C-1, D1). --accepted-list FILE is the project owner's signed list, per
+table: {"accepted_nation_only": {"signed_by", "signed_at", "tables": [...]}}. Only
+asset_logistics_status, asset_fielding and parts_availability may be on it. It is
 loaded after the policy file and before the cluster guard; a list that is
-unreadable, malformed, unsigned, or names an unknown or forbidden table is a
-refusal. The signer is checked and never printed or written; the sha256 and
-tables are written to census.json and census.md. It excuses dims_not_carried only.
+unreadable, malformed, unsigned, or names an unknown table or any other labelled
+table is a refusal, and the whole list is checked before any of it is used. The
+signer is checked and never printed or written; the sha256 and tables are printed
+(summary accepted_list) and written to census.json and census.md. It excuses
+dims_not_carried only.
+
+GATE (D2, design 5.6 and 6.7). --gate, with --accepted-list, --stamp-deployment
+NAME[/CONTAINER] and --pep-deployment NAME[/CONTAINER] (each repeatable), compares
+the no-body policy id of the store (the label_policy row), of every Running pod of
+each stamp deployment and of every Running pod of each PEP deployment. Each pod's
+id is read from the no_body file of the index named by the container's inline
+OPENDDIL_LABEL_POLICY_SET (an absolute path); only that index and that one file
+are read, by cat through the same kubectl function. The gate passes when the
+store has a label_policy row and every id is equal to it; otherwise the result is
+no_body_id_mismatch (also when the store has no label_policy row). A gate that
+cannot read what it compares is a refusal (gate_unreadable), nothing written. It
+prints the sha256 of the accepted list it read; the per-table no-body counts
+print beside it, as always. Only policy ids, names and counts are printed.
+
+BEFORE ACTIVATION. Before activation at a tier: run the census with --gate,
+--accepted-list, --stamp-deployment and --pep-deployment. Compare the SHA-256 the
+census prints for the accepted list with the hash of the list the project owner
+signed. Activation at that tier waits until they are equal and the census exits 0.
 
 NO-BODY COUNTS (C-3, design 6.7). Always, read only: label_policy present or absent,
 and for each labelled table (17 of migration 20261121000000 plus failure_episodes)
@@ -74,7 +95,9 @@ value is read. They never change the exit code.
 EXIT CODES: 0 every declaration is stated for every dimension or dims_not_carried_accepted; 1 some are not
 (the list names each); 3 refused, naming the source (the policy file, an
 unreadable source, asset_declaration.dims absent, --site-dims-read with no
-site_declaration.dims), and no file is written; 78 the cluster guard refused.
+site_declaration.dims, a bad gate argument, a gate read that failed), and no file is
+written; 4 the gate refused: no_body_id_mismatch (the files are written); 78 the
+cluster guard refused.
 A source that cannot be read is a refusal, never an empty list. Order: parse
 arguments, load the policy file, the cluster guard, then reads.
 
@@ -89,6 +112,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -111,6 +135,7 @@ from openddil_labels.model import Declaration, normalise_name  # noqa: E402
 Refusal, run_guard = bf.Refusal, bf.run_guard
 EXIT_OK, EXIT_REFUSED, EXIT_GUARD = bf.EXIT_OK, bf.EXIT_REFUSED, bf.EXIT_GUARD
 EXIT_SOME = 1
+EXIT_GATE = 4
 
 STATED, NO_VALUE, OUT_OF_VOCAB = "stated", "no_value", "out_of_vocabulary"
 MALFORMED, CANNOT_STATE, UNDECLARED = "malformed", "cannot_state", "undeclared_key"
@@ -131,8 +156,8 @@ LABELLED_TABLES = (
     "asset_element_telemetry", "asset_element_state", "intake_records", "effector_launch",
     "effector_resupply", "munition_track", "asset_declaration", "asset_correlation",
     "asset_fielding", "failure_episodes")
-# CM and events may not be on the accepted list (project owner, C-1).
-ACCEPT_FORBIDDEN = ("asset_cm_state", "failure_episodes", "tactical_events")
+# Only these three tables may be on the accepted list (project owner, D1).
+ACCEPT_ALLOWED = ("asset_logistics_status", "asset_fielding", "parts_availability")
 
 SOURCES = ("asset_declaration", "site_declaration", "file_assets_row",
            "file_default", "sidecar", "sim_defaults")
@@ -740,8 +765,9 @@ def load_accepted_list(path: str) -> tuple[frozenset, str]:
         if t not in LABELLED_TABLES:
             raise Refusal(f"accepted_list_unknown_table: {clean(t, 64)} is not a labelled table")
     for t in tables:
-        if t in ACCEPT_FORBIDDEN:
-            raise Refusal(f"accepted_list_forbidden_table: {t} may not be on the accepted list")
+        if t not in ACCEPT_ALLOWED:
+            raise Refusal(f"accepted_list_forbidden_table: {t} may not be on the accepted list "
+                          f"(only {', '.join(ACCEPT_ALLOWED)})")
     return frozenset(tables), hashlib.sha256(raw).hexdigest()
 
 
@@ -848,6 +874,14 @@ def result_md(r: dict) -> str:
         for t, v in nb["tables"].items():
             lines.append(f"| {t} | {v['state']} | " + " | ".join(
                 "-" if v[k] is None else str(v[k]) for k in ("rows", "no_body", "body_under_store_id")) + " |")
+    g = r.get("gate")
+    if g:
+        lines += ["", "## Gate", "", f"Result: {g['result']}. Store no-body id: {g['store'] or 'absent'}. "
+                  f"Accepted list sha256 `{g['accepted_list_sha256']}`. Context {g['context']}, "
+                  f"namespace {g['namespace']}.", "",
+                  "| role | deployment | container | pod | no_body_id |", "|---|---|---|---|---|"]
+        lines += [f"| {x['role']} | {x['deployment']} | {x['container']} | {x['pod']} | {x['no_body_id']} |"
+                  for x in g["reads"]]
     return "\n".join(lines) + "\n"
 
 
@@ -919,6 +953,124 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
     return result, (EXIT_SOME if open_gaps else EXIT_OK)
 
 
+# --------------------------------------------------------------------------
+# The activation gate (D2)
+# --------------------------------------------------------------------------
+
+POLICY_SET_ENV = "OPENDDIL_LABEL_POLICY_SET"
+GATE_PASS, GATE_MISMATCH = "pass", "no_body_id_mismatch"
+
+
+def split_deployment(spec: str) -> tuple[str, str | None]:
+    name, _, container = spec.partition("/")
+    return name, (container or None)
+
+
+def _gate_container(deps: dict, name: str, container: str | None) -> tuple[str, str]:
+    """(container name, inline index path) of one named deployment."""
+    found = [d for d in deps.get("items") or [] if (d.get("metadata") or {}).get("name") == name]
+    if not found:
+        raise Refusal("the deployment does not exist")
+    cs = (((found[0].get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or []
+    if container is not None:
+        chosen = [c for c in cs if c.get("name") == container]
+        if not chosen:
+            raise Refusal("the named container does not exist")
+    else:
+        chosen = [c for c in cs if POLICY_SET_ENV in env_of(c)]
+        if len(chosen) != 1:
+            raise Refusal(f"{len(chosen)} containers set {POLICY_SET_ENV}; name one with NAME/CONTAINER")
+    c = chosen[0]
+    value = env_of(c).get(POLICY_SET_ENV)
+    if value is None:
+        raise Refusal(f"the container does not set {POLICY_SET_ENV}")
+    if not isinstance(value, str):
+        raise Refusal(f"{POLICY_SET_ENV} is not inline (valueFrom)")
+    if not value.startswith("/") or ".." in value.split("/"):
+        raise Refusal(f"{POLICY_SET_ENV} is not an absolute path without '..'")
+    return c["name"], value
+
+
+def _gate_json(text: str, reason: str):
+    try:
+        return json.loads(text, object_pairs_hook=lpf._no_duplicate_keys)
+    except ValueError:
+        raise Refusal(reason)
+
+
+def gate_no_body_name(index_text: str) -> str:
+    """The no_body file name of an index, under load_policy_set's rules and reasons."""
+    data = _gate_json(index_text, "policy_set_malformed")
+    idx = data.get("policy_set") if isinstance(data, dict) and len(data) == 1 else None
+    if not isinstance(idx, dict) or set(idx) != {"active", "no_body", "files"}:
+        raise Refusal("policy_set_malformed")
+    files = idx["files"]
+    if (not isinstance(files, list) or not files or not all(lpf._plain_name(f) for f in files)
+            or len(set(files)) != len(files)):
+        raise Refusal("policy_set_files_malformed")
+    for role in ("active", "no_body"):
+        if not isinstance(idx[role], str) or idx[role] not in files:
+            raise Refusal(f"policy_set_{role}_not_in_files")
+    return idx["no_body"]
+
+
+def gate_no_body_id(text: str) -> str:
+    """The policy id of a no_body file, which must declare nation and nothing else."""
+    data = _gate_json(text, "policy_set_no_body_malformed")
+    try:
+        policy = lpf.policy_from_data(data)
+    except lpf.PolicyError as exc:
+        raise Refusal("policy_set_no_body_invalid: " + "; ".join(
+            f"{p.member}: {p.reason}" for p in exc.problems))
+    if [d.name for d in policy.declaration.dimensions] != ["nation"]:
+        raise Refusal("policy_set_no_body_not_nation_only")
+    return policy.policy_id
+
+
+def run_gate(kube: ReadKube, store_id: str | None, accepted_sha: str, stamps: list[str],
+             peps: list[str], context: str, namespace: str, out=None) -> dict:
+    """Read the no-body id of every Running pod of each stamp and PEP deployment
+    and compare with the store's. A read that fails is a Refusal; a mismatch is
+    the returned result."""
+    out = out or sys.stdout
+    deps = kube.get_json("deployments")
+    pods = kube.get_json("pods")
+    reads = []
+    for role, specs in (("stamp", stamps), ("pep", peps)):
+        for spec in specs:
+            name, want = split_deployment(spec)
+            try:
+                container, index = _gate_container(deps, name, want)
+                names = running_pods(pods, name)
+                if not names:
+                    raise Refusal("no Running pod")
+                for pod in names:
+                    no_body = gate_no_body_name(kube.cat(pod, container, index))
+                    nb_path = posixpath.join(posixpath.dirname(index), no_body)
+                    reads.append({"role": role, "deployment": name, "container": container, "pod": pod,
+                                  "no_body_id": gate_no_body_id(kube.cat(pod, container, nb_path))})
+            except Refusal as r:
+                raise Refusal(f"gate_unreadable: {role} {clean(name, 64)}: {r.reason}")
+    ok = store_id is not None and all(r["no_body_id"] == store_id for r in reads)
+    gate = {"result": GATE_PASS if ok else GATE_MISMATCH,
+            "store": None if store_id is None else clean(store_id, 120),
+            "reads": [{**r, "no_body_id": clean(r["no_body_id"], 120)} for r in reads],
+            "accepted_list_sha256": accepted_sha, "context": context, "namespace": namespace}
+    out.write(f"gate\tno_body_id\tstore\t{gate['store'] or 'absent'}\n")
+    for r in gate["reads"]:
+        out.write(f"gate\tno_body_id\t{r['role']}\t{r['deployment']}/{r['container']}\t{r['pod']}\t"
+                  f"{r['no_body_id']}\n")
+    out.write(f"gate\taccepted_list_sha256\t{accepted_sha}\n")
+    out.write(f"gate\tresult\t{gate['result']}\n")
+    return gate
+
+
+def gate_refusal_line(gate: dict) -> str:
+    ids = lambda role: ",".join(sorted({r["no_body_id"] for r in gate["reads"] if r["role"] == role}))  # noqa: E731
+    return (f"REFUSED: {GATE_MISMATCH}: {gate['context']}/{gate['namespace']} "
+            f"store={gate['store'] or 'absent'} stamp={ids('stamp')} pep={ids('pep')}")
+
+
 def main(argv: list[str] | None = None, run=subprocess.run) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--policy", required=True, help="the pending policy file")
@@ -932,9 +1084,25 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
                     help="Part B is rolled and HELD at this tier: judge site declarations by their dims")
     ap.add_argument("--accepted-list", help="the project owner's signed list of tables that may be "
                     "nation-only (C-1); only dims_not_carried on those tables is accepted")
+    ap.add_argument("--gate", action="store_true",
+                    help="refuse (exit 4) when the no-body ids of the store, the stamp and the PEP differ")
+    ap.add_argument("--stamp-deployment", action="append", metavar="NAME[/CONTAINER]",
+                    help="a stamp deployment whose pods the gate reads (repeatable)")
+    ap.add_argument("--pep-deployment", action="append", metavar="NAME[/CONTAINER]",
+                    help="a PEP deployment whose pods the gate reads (repeatable)")
     ap.add_argument("--out", required=True, help="directory for census.json and census.md")
     args = ap.parse_args(argv)
     try:
+        if args.gate:
+            for flag, reason in ((args.accepted_list, "gate_needs_accepted_list"),
+                                 (args.stamp_deployment, "gate_needs_stamp_deployment"),
+                                 (args.pep_deployment, "gate_needs_pep_deployment")):
+                if not flag:
+                    raise Refusal(f"{reason}: --gate needs --accepted-list, --stamp-deployment "
+                                  "and --pep-deployment")
+        elif args.stamp_deployment or args.pep_deployment:
+            raise Refusal("gate_flags_without_gate: --stamp-deployment and --pep-deployment "
+                          "are read only with --gate")
         try:
             policy, sha = lpf.load_policy_file(args.policy)
         except lpf.PolicyFileError as exc:
@@ -945,7 +1113,18 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             raise Refusal(f"--context {args.context} is not the asserted context {ctx}")
         kube = ReadKube(ctx, args.namespace, args.pod, args.db, args.user, run=run)
         result, code = run_census(kube, policy, sha, args.site_dims_read, accepted=accepted)
+        if accepted is not None:
+            sys.stdout.write(f"summary\taccepted_list\tsha256={accepted[1]}\t"
+                             f"tables={','.join(sorted(accepted[0]))}\n")
+        gate = None
+        if args.gate:
+            gate = run_gate(kube, result["no_body"]["label_policy_id"], accepted[1],
+                            args.stamp_deployment, args.pep_deployment, ctx, args.namespace)
+            result["gate"] = gate
         write_files(pathlib.Path(args.out), result)
+        if gate is not None and gate["result"] != GATE_PASS:
+            print(gate_refusal_line(gate), file=sys.stderr)
+            return EXIT_GATE
         return code
     except Refusal as r:
         print(f"REFUSED: {r.reason}", file=sys.stderr)

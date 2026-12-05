@@ -974,6 +974,319 @@ def test_the_no_body_read_sits_between_the_census_and_the_after_counts(tmp_path,
 
 
 # ---------------------------------------------------------------------------
+# SPEC H: three tables only (D1), and the activation gate (D2)
+# ---------------------------------------------------------------------------
+
+GATE_DIR = TESTS / "gate"
+STORE_ID = "urn:oid:1.3.6.1.4.1.32473.1"      # no-body-a.json
+OTHER_ID = "urn:oid:1.3.6.1.4.1.32473.3"      # no-body-b.json
+THREE = ["asset_logistics_status", "asset_fielding", "parts_availability"]
+PRIVATE_BITS = ("nation-steward", "the policy rows were keyed", "test-fixture-signer", SIGNER, "ATL", "BDR")
+
+
+@pytest.mark.parametrize("table", ["asset_capability_state", "intake_records", "munition_track",
+                                   "asset_cm_state", "tactical_events", "failure_episodes", "inventory_items"])
+def test_d1_a_labelled_table_beyond_the_three_is_refused_as_forbidden(tmp_path, pol, capsys, table):
+    fake = Fake([asset("A1")], site_table=True)
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list",
+                            str(_accepted(tmp_path, [table])), capsys=capsys)
+    assert code == 3 and "accepted_list_forbidden_table" in err and table in err
+    assert "only asset_logistics_status, asset_fielding, parts_availability" in err
+    assert not out.exists() and fake.calls == []
+
+
+def test_d1_exactly_the_three_pass_and_the_sha256_line_is_printed(tmp_path, pol, capsys):
+    import hashlib
+    lst = _accepted(tmp_path, THREE)
+    code, out, so, _ = go(tmp_path, pol, Fake([asset("A1", {"data_rights_holder": []})]),
+                          "--accepted-list", str(lst), capsys=capsys)
+    assert code == 0
+    sha = hashlib.sha256(lst.read_bytes()).hexdigest()
+    assert f"summary\taccepted_list\tsha256={sha}\ttables=asset_fielding,asset_logistics_status,parts_availability\n" in so
+    assert result_json(out)["accepted_list"]["sha256"] == sha
+
+
+def test_d1_no_accepted_list_prints_no_sha256_line(tmp_path, pol, capsys):
+    _, _, so, _ = go(tmp_path, pol, Fake([asset("A1", {"data_rights_holder": []})]), capsys=capsys)
+    assert "summary\taccepted_list" not in so
+
+
+def test_d1_an_unknown_name_is_still_unknown_not_forbidden(tmp_path, pol, capsys):
+    code, out, _, err = go(tmp_path, pol, Fake([asset("A1")]), "--accepted-list",
+                           str(_accepted(tmp_path, ["not_a_labelled_table"])), capsys=capsys)
+    assert code == 3 and "accepted_list_unknown_table" in err and "forbidden" not in err
+
+
+def test_d1_three_plus_one_forbidden_is_refused_whole(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list",
+                            str(_accepted(tmp_path, THREE + ["munition_track"])), capsys=capsys)
+    assert code == 3 and "accepted_list_forbidden_table: munition_track" in err
+    assert not out.exists() and fake.calls == [] and "summary" not in so
+
+
+# --- the gate ---------------------------------------------------------------------
+
+def _gt(name):
+    return (GATE_DIR / name).read_text(encoding="utf-8")
+
+
+class GateFake(Fake):
+    """Fake, with a stamp Deployment and a PEP Deployment whose pods each read
+    their own index (stamp: /lp-stamp/index.json, pep: /lp-pep/index.json)."""
+
+    def __init__(self, stamp_index="index.json", pep_indexes=("index.json",), phases=None,
+                 stamp_env=None, pep_env=None, extra_stamp_container=False, **kw):
+        self.stamp_dep = dep("stamp", [{"name": "main", "env": stamp_env if stamp_env is not None else
+                                        [{"name": "OPENDDIL_LABEL_POLICY_SET", "value": "/lp-stamp/index.json"}]}]
+                             + ([{"name": "side", "env": [{"name": "OPENDDIL_LABEL_POLICY_SET",
+                                                           "value": "/lp-stamp/index.json"}]}]
+                                if extra_stamp_container else []))
+        self.pep_dep = dep("pep", [{"name": "pep", "env": pep_env if pep_env is not None else
+                                    [{"name": "OPENDDIL_LABEL_POLICY_SET", "value": "/lp-pep/index.json"}]}])
+        super().__init__(deployments=[self.stamp_dep, self.pep_dep], **kw)
+        self.pod_files = {}
+        self.phases = phases or {}
+        self.pep_pods = [f"pep-abc12-p{i}" for i in range(len(pep_indexes))]
+        self.stamp_pod = "stamp-abc12-s0"
+        self.set_pod("stamp-abc12-s0", "/lp-stamp", stamp_index)
+        for p, ix in zip(self.pep_pods, pep_indexes):
+            self.set_pod(p, "/lp-pep", ix)
+        self.cats: list[tuple] = []
+
+    def set_pod(self, pod_name, d, index_name):
+        self.pod_files[(pod_name, d + "/index.json")] = _gt(index_name)
+        for f in ("no-body-a.json", "no-body-b.json", "not-nation-only.json"):
+            self.pod_files[(pod_name, f"{d}/{f}")] = _gt(f)
+
+    def __call__(self, argv, **kw):
+        if argv[:1] == ["kubectl"] and argv[5:7] == ["get", "pods"]:
+            self.calls.append(list(argv))
+            items = []
+            for name in [self.stamp_pod] + self.pep_pods:
+                owner = name.rsplit("-", 2)[0]
+                items.append({"metadata": {"name": name, "ownerReferences":
+                                           [{"kind": "ReplicaSet", "name": owner + "-abc12"}]},
+                              "status": {"phase": self.phases.get(name, "Running")}})
+            return _cp(json.dumps({"items": items}))
+        if argv[:1] == ["kubectl"] and "cat" in argv:
+            self.calls.append(list(argv))
+            pod_name, path = argv[argv.index("exec") + 1], argv[-1]
+            self.cats.append((pod_name, path))
+            if (pod_name, path) in self.pod_files:
+                return _cp(self.pod_files[(pod_name, path)])
+            return _cp("", 1, "no such file")
+        return super().__call__(argv, **kw)
+
+
+GATE_FLAGS = ["--gate", "--accepted-list", str(ACCEPTED_FILE),
+              "--stamp-deployment", "stamp", "--pep-deployment", "pep"]
+GOOD_ROWS = [asset("A1", {"data_rights_holder": []})]
+
+
+def _gate(tmp_path, pol, capsys, fake=None, flags=GATE_FLAGS, rows=GOOD_ROWS, nb_policy=STORE_ID):
+    fake = fake or GateFake(rows=rows, nb_policy=nb_policy,
+                            nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}})
+    return fake, go(tmp_path, pol, fake, *flags, capsys=capsys)
+
+
+def _gate_lines(so):
+    return [l.split("\t") for l in so.splitlines() if l.startswith("gate\t")]
+
+
+def test_gate_all_three_equal_passes_with_the_census_exit_and_counts_beside_it(tmp_path, pol, capsys):
+    fake, (code, out, so, err) = _gate(tmp_path, pol, capsys)
+    assert code == 0 and err == ""
+    lines = _gate_lines(so)
+    assert ["gate", "no_body_id", "store", STORE_ID] in lines
+    assert ["gate", "no_body_id", "stamp", "stamp/main", "stamp-abc12-s0", STORE_ID] in lines
+    assert ["gate", "no_body_id", "pep", "pep/pep", "pep-abc12-p0", STORE_ID] in lines
+    assert lines[-1] == ["gate", "result", "pass"]
+    assert ["gate", "accepted_list_sha256", cd.load_accepted_list(str(ACCEPTED_FILE))[1]] in lines
+    assert _summary(so, "asset_fielding") == ["counted", "rows=4", "no_body=2", "body_under_store_id=1"]
+    g = result_json(out)["gate"]
+    assert g["result"] == "pass" and g["store"] == STORE_ID and g["context"] == "ctx-a"
+    assert g["namespace"] == "ns-a" and len(g["reads"]) == 2
+    assert set(g["reads"][0]) == {"role", "deployment", "container", "pod", "no_body_id"}
+    assert "## Gate" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_without_the_gate_census_json_has_no_gate_key(tmp_path, pol, capsys):
+    _, out, _, _ = go(tmp_path, pol, Fake(GOOD_ROWS), capsys=capsys)
+    assert "gate" not in result_json(out)
+
+
+def test_gate_the_stamp_id_differs_is_exit_4_files_written(tmp_path, pol, capsys):
+    fake = GateFake(stamp_index="index-b.json", rows=GOOD_ROWS, nb_policy=STORE_ID,
+                    nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}})
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 4
+    assert f"REFUSED: no_body_id_mismatch: ctx-a/ns-a store={STORE_ID} stamp={OTHER_ID} pep={STORE_ID}" in err
+    assert result_json(out)["gate"]["result"] == "no_body_id_mismatch"
+    assert (out / "census.md").exists()
+    assert ["gate", "result", "no_body_id_mismatch"] in _gate_lines(so)
+    assert _summary(so, "asset_fielding")[0] == "counted"
+
+
+def test_gate_the_pep_id_differs_is_exit_4(tmp_path, pol, capsys):
+    fake = GateFake(pep_indexes=("index-b.json",), rows=GOOD_ROWS, nb_policy=STORE_ID)
+    _, (code, out, _, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 4 and "no_body_id_mismatch" in err and f"pep={OTHER_ID}" in err
+    assert out.exists()
+
+
+def test_gate_a_store_with_no_label_policy_row_is_exit_4_and_prints_absent(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=None)
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 4 and "store=absent" in err
+    assert ["gate", "no_body_id", "store", "absent"] in _gate_lines(so)
+    assert result_json(out)["gate"]["store"] is None
+    assert _summary(so, "label_policy") == ["absent"]
+
+
+def test_gate_two_running_pep_pods_with_different_ids_is_exit_4(tmp_path, pol, capsys):
+    fake = GateFake(pep_indexes=("index.json", "index-b.json"), rows=GOOD_ROWS, nb_policy=STORE_ID)
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 4 and f"pep={STORE_ID},{OTHER_ID}" in err
+    assert len(result_json(out)["gate"]["reads"]) == 3
+
+
+def test_gate_a_pod_that_is_not_running_is_not_read(tmp_path, pol, capsys):
+    fake = GateFake(pep_indexes=("index.json", "index-b.json"), rows=GOOD_ROWS, nb_policy=STORE_ID,
+                    phases={"pep-abc12-p1": "Pending"})
+    _, (code, _, _, _) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 0
+    assert not any(p == "pep-abc12-p1" for p, _ in fake.cats)
+
+
+def test_gate_pass_with_a_census_gap_exits_1(tmp_path, pol, capsys):
+    _, (code, out, so, _) = _gate(tmp_path, pol, capsys, rows=[asset("A1")])
+    assert code == 1 and ["gate", "result", "pass"] in _gate_lines(so)
+    assert result_json(out)["gate"]["result"] == "pass"
+
+
+def test_gate_mismatch_beats_a_census_gap(tmp_path, pol, capsys):
+    fake = GateFake(pep_indexes=("index-b.json",), rows=[asset("A1")], nb_policy=STORE_ID)
+    _, (code, _, _, _) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 4
+
+
+@pytest.mark.parametrize("flags,reason", [
+    (["--gate", "--stamp-deployment", "stamp", "--pep-deployment", "pep"], "gate_needs_accepted_list"),
+    (["--gate", "--accepted-list", str(ACCEPTED_FILE), "--pep-deployment", "pep"],
+     "gate_needs_stamp_deployment"),
+    (["--gate", "--accepted-list", str(ACCEPTED_FILE), "--stamp-deployment", "stamp"],
+     "gate_needs_pep_deployment"),
+    (["--stamp-deployment", "stamp"], "gate_flags_without_gate"),
+    (["--pep-deployment", "pep"], "gate_flags_without_gate"),
+])
+def test_gate_each_argument_refusal_is_exit_3_before_anything_runs(tmp_path, capsys, flags, reason):
+    fake = GateFake(rows=GOOD_ROWS)
+    code, out, so, err = go(tmp_path, tmp_path / "missing-policy.json", fake, *flags, capsys=capsys)
+    assert code == 3 and reason in err
+    assert "policy file" not in err  # checked before the policy file loads
+    assert not out.exists() and fake.calls == []
+
+
+@pytest.mark.parametrize("make,needle", [
+    ("no_deployment", "the deployment does not exist"),
+    ("value_from", "not inline"),
+    ("no_running", "no Running pod"),
+    ("relative", "not an absolute path"),
+    ("dotdot", "not an absolute path"),
+    ("two_containers", "2 containers set OPENDDIL_LABEL_POLICY_SET"),
+    ("no_env", "0 containers set OPENDDIL_LABEL_POLICY_SET"),
+    ("named_missing", "the named container does not exist"),
+    ("malformed_index", "policy_set_malformed"),
+    ("not_nation_only", "policy_set_no_body_not_nation_only"),
+    ("file_unreadable", "gate_unreadable"),
+    ("duplicate_key", "policy_set_malformed"),
+])
+def test_gate_each_unreadable_case_is_exit_3_with_nothing_written(tmp_path, pol, capsys, make, needle):
+    flags = list(GATE_FLAGS)
+    kw = {}
+    if make == "no_deployment":
+        flags[flags.index("pep")] = "nope"
+    elif make == "value_from":
+        kw["pep_env"] = [{"name": "OPENDDIL_LABEL_POLICY_SET",
+                          "valueFrom": {"configMapKeyRef": {"name": "x", "key": "y"}}}]
+    elif make == "no_running":
+        kw["phases"] = {"stamp-abc12-s0": "Pending"}
+    elif make == "relative":
+        kw["stamp_env"] = [{"name": "OPENDDIL_LABEL_POLICY_SET", "value": "lp-stamp/index.json"}]
+    elif make == "dotdot":
+        kw["stamp_env"] = [{"name": "OPENDDIL_LABEL_POLICY_SET", "value": "/lp-stamp/../index.json"}]
+    elif make == "two_containers":
+        kw["extra_stamp_container"] = True
+    elif make == "no_env":
+        kw["stamp_env"] = []
+    elif make == "named_missing":
+        flags[flags.index("stamp")] = "stamp/other"
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID, **kw)
+    if make == "malformed_index":
+        fake.pod_files[("stamp-abc12-s0", "/lp-stamp/index.json")] = '{"policy_set": {"active": 1}}'
+    elif make == "duplicate_key":
+        fake.pod_files[("stamp-abc12-s0", "/lp-stamp/index.json")] = '{"policy_set": {}, "policy_set": {}}'
+    elif make == "not_nation_only":
+        fake.pod_files[("stamp-abc12-s0", "/lp-stamp/index.json")] = _gt("index-bad-no-body.json")
+    elif make == "file_unreadable":
+        del fake.pod_files[("stamp-abc12-s0", "/lp-stamp/no-body-a.json")]
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake, flags=flags)
+    assert code == 3 and "gate_unreadable" in err and needle in err, err
+    assert not out.exists()
+    for bit in PRIVATE_BITS:
+        assert bit not in err
+
+
+def test_gate_every_kubectl_argv_is_a_get_or_a_cat_of_the_index_and_its_no_body_file(tmp_path, pol, capsys):
+    fake, (code, _, _, _) = _gate(tmp_path, pol, capsys)
+    assert code == 0
+    cats = []
+    for c in fake.calls:
+        if c[0] != "kubectl":
+            continue
+        rest = c[5:]
+        if rest[0] == "get":
+            assert rest[1] in ("deployments", "pods") and rest[2:] == ["-o", "json"]
+        elif "cat" in rest:
+            assert rest[0] == "exec" and rest[2] == "-c" and rest[4:8] == ["--", "timeout", "120", "cat"]
+            cats.append((rest[1], rest[3], rest[8]))
+        else:
+            assert "psql" in rest
+    gate_cats = [c for c in cats if c[2].startswith("/lp-")]
+    assert sorted(gate_cats) == sorted([("stamp-abc12-s0", "main", "/lp-stamp/index.json"),
+                                        ("stamp-abc12-s0", "main", "/lp-stamp/no-body-a.json"),
+                                        ("pep-abc12-p0", "pep", "/lp-pep/index.json"),
+                                        ("pep-abc12-p0", "pep", "/lp-pep/no-body-a.json")])
+    # the gate reads each of the two lists once
+    assert sum(1 for c in fake.calls if c[0] == "kubectl" and c[5:7] == ["get", "pods"]) == 2  # census + gate
+
+
+def test_gate_no_policy_content_or_signer_in_stdout_json_or_md(tmp_path, pol, capsys):
+    for n, fake in enumerate((GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID),
+                              GateFake(pep_indexes=("index-b.json",), rows=GOOD_ROWS, nb_policy=STORE_ID))):
+        sub = tmp_path / f"r{n}"
+        sub.mkdir()
+        code, out, so, err = go(sub, pol, fake, *GATE_FLAGS, capsys=capsys)
+        text = so + err + (out / "census.json").read_text(encoding="utf-8") + \
+            (out / "census.md").read_text(encoding="utf-8")
+        for bit in PRIVATE_BITS:
+            assert bit not in text, bit
+
+
+def test_gate_docstring_has_the_run_list_and_the_exit_code():
+    doc = " ".join(SCRIPT.read_text(encoding="utf-8").split())
+    for phrase in ("GATE (D2", "no_body_id_mismatch", "Compare the SHA-256 the census prints for the accepted "
+                   "list with the hash of the list the project owner signed",
+                   "Activation at that tier waits until they are equal and the census exits 0",
+                   "4 the gate refused: no_body_id_mismatch (the files are written)"):
+        assert phrase in doc, phrase
+    for f in GATE_DIR.iterdir():
+        assert b"\r" not in f.read_bytes()
+
+
+
+# ---------------------------------------------------------------------------
 # Postgres
 # ---------------------------------------------------------------------------
 
