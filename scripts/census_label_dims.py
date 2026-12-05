@@ -59,7 +59,10 @@ file). Secrets are never read. The only writes are census.json and census.md
 under --out, at the end, by temp file and rename.
 
 ACCEPTED LIST (C-1, D1). --accepted-list FILE is the project owner's signed list, per
-table: {"accepted_nation_only": {"signed_by", "signed_at", "tables": [...]}}. Only
+table: {"accepted_nation_only": {"signed_by", "signed_at", "tables": [...]}}, and optionally
+a second section "accepted_region_unlabelled" of the same shape, whose tables may only be
+region_fleet_summary, region_top_factors and region_wear_trends (a bad region section
+refuses the whole list). Only
 asset_logistics_status, asset_fielding and parts_availability may be on it. It is
 loaded after the policy file and before the cluster guard; a list that is
 unreadable, malformed, unsigned, or names an unknown table or any other labelled
@@ -76,9 +79,14 @@ id is read from the no_body file of the index named by the container's inline
 OPENDDIL_LABEL_POLICY_SET (an absolute path); only that index and that one file
 are read, by cat through the same kubectl function. The gate passes when the
 store has a label_policy row and every id is equal to it; otherwise the result is
-no_body_id_mismatch (also when the store has no label_policy row). A gate that
+no_body_id_mismatch (also when the store has no label_policy row). It also reads, in
+one read-only call, which of the three region tables (region_fleet_summary,
+region_top_factors, region_wear_trends) have both label_key and label columns; each
+without them must be on the accepted list's region section, else the result is
+region_table_unlabelled (a nation-only policy skips this read). A gate that
 cannot read what it compares is a refusal (gate_unreadable), nothing written. It
-prints the sha256 of the accepted list it read; the per-table no-body counts
+prints the sha256 of the accepted list it read (of the whole file, so the region section
+is inside it); the per-table no-body counts
 print beside it, as always. Only policy ids, names and counts are printed.
 
 BEFORE ACTIVATION. Before activation at a tier: run the census with --gate,
@@ -96,7 +104,7 @@ EXIT CODES: 0 every declaration is stated for every dimension or dims_not_carrie
 (the list names each); 3 refused, naming the source (the policy file, an
 unreadable source, asset_declaration.dims absent, --site-dims-read with no
 site_declaration.dims, a bad gate argument, a gate read that failed), and no file is
-written; 4 the gate refused: no_body_id_mismatch (the files are written); 78 the
+written; 4 the gate refused: no_body_id_mismatch (the files are written), or region_table_unlabelled (also written); 78 the
 cluster guard refused.
 A source that cannot be read is a refusal, never an empty list. Order: parse
 arguments, load the policy file, the cluster guard, then reads.
@@ -157,6 +165,10 @@ LABELLED_TABLES = (
     "effector_resupply", "munition_track", "asset_declaration", "asset_correlation",
     "asset_fielding", "failure_episodes")
 # Only these three tables may be on the accepted list (project owner, D1).
+# Ruled 4 December: region tables without a label are a named exception for this slice,
+# not accepted for activation; each carries a rollup label or is signed onto the list.
+REGION_TABLES = ("region_fleet_summary", "region_top_factors", "region_wear_trends")
+GATE_REGION = "region_table_unlabelled"
 ACCEPT_ALLOWED = ("asset_logistics_status", "asset_fielding", "parts_availability")
 
 SOURCES = ("asset_declaration", "site_declaration", "file_assets_row",
@@ -734,19 +746,9 @@ def undeclared_keys(policy, dims) -> list[str]:
     return sorted(set(out))
 
 
-def load_accepted_list(path: str) -> tuple[frozenset, str]:
-    """(tables, file sha256) of the project owner's signed list (C-1). The signer
-    is checked and never returned, printed or written."""
-    try:
-        raw = pathlib.Path(path).read_bytes()
-        doc = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
-        raise Refusal("accepted_list_unreadable: the accepted list is missing or not JSON")
-    bad = Refusal("accepted_list_malformed: expected only "
-                  '{"accepted_nation_only": {"signed_by", "signed_at", "tables"}}')
-    if not isinstance(doc, dict) or set(doc) != {"accepted_nation_only"}:
-        raise bad
-    body = doc["accepted_nation_only"]
+def _section_tables(body, bad: Refusal) -> list:
+    """The checks one section of the accepted list shares: shape, non-empty unique
+    strings, signer and date present, date YYYY-MM-DD. Returns the tables."""
     if not isinstance(body, dict) or set(body) != {"signed_by", "signed_at", "tables"}:
         raise bad
     by, at, tables = body["signed_by"], body["signed_at"], body["tables"]
@@ -761,6 +763,23 @@ def load_accepted_list(path: str) -> tuple[frozenset, str]:
         datetime.date.fromisoformat(at)
     except ValueError:
         raise bad
+    return tables
+
+
+def _load_sections(path: str) -> tuple[frozenset, frozenset, str]:
+    try:
+        raw = pathlib.Path(path).read_bytes()
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        raise Refusal("accepted_list_unreadable: the accepted list is missing or not JSON")
+    bad = Refusal("accepted_list_malformed: expected only "
+                  '{"accepted_nation_only": {"signed_by", "signed_at", "tables"}} or that and '
+                  '"accepted_region_unlabelled" of the same shape')
+    if not isinstance(doc, dict) or set(doc) not in ({"accepted_nation_only"},
+                                                      {"accepted_nation_only", "accepted_region_unlabelled"}):
+        raise bad
+    tables = _section_tables(doc["accepted_nation_only"], bad)
+    region = _section_tables(doc["accepted_region_unlabelled"], bad) if "accepted_region_unlabelled" in doc else []
     for t in tables:
         if t not in LABELLED_TABLES:
             raise Refusal(f"accepted_list_unknown_table: {clean(t, 64)} is not a labelled table")
@@ -768,7 +787,25 @@ def load_accepted_list(path: str) -> tuple[frozenset, str]:
         if t not in ACCEPT_ALLOWED:
             raise Refusal(f"accepted_list_forbidden_table: {t} may not be on the accepted list "
                           f"(only {', '.join(ACCEPT_ALLOWED)})")
-    return frozenset(tables), hashlib.sha256(raw).hexdigest()
+    for t in region:
+        if t not in REGION_TABLES:
+            raise Refusal(f"accepted_list_forbidden_table: {clean(t, 64)} may not be on the region section "
+                          f"(only {', '.join(REGION_TABLES)})")
+    return frozenset(tables), frozenset(region), hashlib.sha256(raw).hexdigest()
+
+
+def load_accepted_list(path: str) -> tuple[frozenset, str]:
+    """(tables, file sha256) of the project owner's signed list (C-1). The signer
+    is checked and never returned, printed or written. The optional region
+    section is checked too, so a bad one refuses the whole list."""
+    tables, _, sha = _load_sections(path)
+    return tables, sha
+
+
+def load_region_section(path: str) -> frozenset:
+    """The region section's tables, empty when the file has none. Every check of
+    load_accepted_list runs first. The signer is never returned."""
+    return _load_sections(path)[1]
 
 
 def judge(decls: list[dict], policy, site_dims_read: bool, accepted: frozenset | None = None) -> list[dict]:
@@ -882,6 +919,13 @@ def result_md(r: dict) -> str:
                   "| role | deployment | container | pod | no_body_id |", "|---|---|---|---|---|"]
         lines += [f"| {x['role']} | {x['deployment']} | {x['container']} | {x['pod']} | {x['no_body_id']} |"
                   for x in g["reads"]]
+        rg = g.get("region")
+        if rg is not None:
+            lines += ["", f"Region tables: {g['region_result']}.", ""]
+            if not rg["checked"]:
+                lines.append("Region check skipped: nation-only policy.")
+            else:
+                lines += ["| table | status |", "|---|---|"] + [f"| {t} | {v} |" for t, v in rg["tables"].items()]
     return "\n".join(lines) + "\n"
 
 
@@ -1065,6 +1109,37 @@ def run_gate(kube: ReadKube, store_id: str | None, accepted_sha: str, stamps: li
     return gate
 
 
+def region_shape_sql() -> str:
+    """Which region tables have a label_key or label column. Names from REGION_TABLES only."""
+    return ("SELECT 'rg_col', table_name::text, column_name::text FROM information_schema.columns "
+            "WHERE table_schema = 'public' AND column_name IN ('label_key', 'label') "
+            f"AND table_name IN ({_in_list(REGION_TABLES)}) "
+            "UNION ALL SELECT 'end', '', ''")
+
+
+def run_region_gate(kube: ReadKube, policy, listed: frozenset, out=None) -> dict:
+    """Each region table must carry label_key and label, or be on the signed
+    region list. A nation-only policy reads nothing. A failed read is a Refusal."""
+    out = out or sys.stdout
+    if not checked_dimensions(policy):
+        out.write("gate\tregion\tskipped\tnation_only_policy\n")
+        return {"checked": False, "tables": {}}
+    try:
+        rows = store_read(kube, region_shape_sql(), 3, "region tables")
+    except Refusal as r:
+        raise Refusal(f"gate_unreadable: store region tables: {r.reason}")
+    cols = {t: {r[2] for r in rows if r[0] == "rg_col" and r[1] == t} for t in REGION_TABLES}
+    tables = {t: "label_column" if cols[t] >= {"label_key", "label"} else
+              "listed" if t in listed else "unlabelled" for t in REGION_TABLES}
+    for t, status in tables.items():
+        out.write(f"gate\tregion\t{t}\t{status}\n")
+    return {"checked": True, "tables": tables}
+
+
+def region_unlabelled(gate: dict) -> list:
+    return [t for t, v in gate["region"]["tables"].items() if v == "unlabelled"]
+
+
 def gate_refusal_line(gate: dict) -> str:
     ids = lambda role: ",".join(sorted({r["no_body_id"] for r in gate["reads"] if r["role"] == role}))  # noqa: E731
     return (f"REFUSED: {GATE_MISMATCH}: {gate['context']}/{gate['namespace']} "
@@ -1118,13 +1193,24 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
                              f"tables={','.join(sorted(accepted[0]))}\n")
         gate = None
         if args.gate:
+            # The region check runs first, so the no-body result stays the last gate line.
+            region = run_region_gate(kube, policy, load_region_section(args.accepted_list))
+            region_result = GATE_REGION if any(v == "unlabelled" for v in region["tables"].values()) \
+                else GATE_PASS
+            sys.stdout.write(f"gate\tregion_result\t{region_result}\n")
             gate = run_gate(kube, result["no_body"]["label_policy_id"], accepted[1],
                             args.stamp_deployment, args.pep_deployment, ctx, args.namespace)
+            gate["region"], gate["region_result"] = region, region_result
             result["gate"] = gate
         write_files(pathlib.Path(args.out), result)
-        if gate is not None and gate["result"] != GATE_PASS:
-            print(gate_refusal_line(gate), file=sys.stderr)
-            return EXIT_GATE
+        if gate is not None:
+            if gate["result"] != GATE_PASS:
+                print(gate_refusal_line(gate), file=sys.stderr)
+            if gate["region_result"] != GATE_PASS:
+                print(f"REFUSED: {GATE_REGION}: {gate['context']}/{gate['namespace']} "
+                      f"tables={','.join(region_unlabelled(gate))}", file=sys.stderr)
+            if gate["result"] != GATE_PASS or gate["region_result"] != GATE_PASS:
+                return EXIT_GATE
         return code
     except Refusal as r:
         print(f"REFUSED: {r.reason}", file=sys.stderr)

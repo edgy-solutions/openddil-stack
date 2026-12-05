@@ -126,12 +126,16 @@ class Fake:
 
     def __init__(self, rows=(), deployments=(), files=None, site_table=False, site_dims_col=True,
                  asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None,
-                 nb_tables=None, nb_policy=None, nb_policy_table=None):
+                 nb_tables=None, nb_policy=None, nb_policy_table=None, region_cols=None):
         # nb_tables: {table: {"label": bool, "rows": n, "no_body": n, "body": n}}; absent = no such table
         self.nb_tables = dict(nb_tables or {})
         self.nb_policy = nb_policy
         self.nb_policy_table = (nb_policy is not None) if nb_policy_table is None else nb_policy_table
         self.nb_sql: list[str] = []
+        # region_cols: {table: [columns]}; default, every region table has label_key and label
+        self.region_cols = {t: ['label_key', 'label'] for t in cd.REGION_TABLES} if region_cols is None \
+            else dict(region_cols)
+        self.region_sql: list[str] = []
         self.rows, self.deployments = list(rows), list(deployments)
         self.files = dict(FILES if files is None else files)
         self.site_table, self.site_dims_col, self.asset_dims_col = site_table, site_dims_col, asset_dims_col
@@ -184,6 +188,12 @@ class Fake:
             return _cp("", 1, "psql boom")
         if self.psql_out is not None:
             return _cp(self.psql_out)
+        if "'rg_col'" in sql:
+            self.region_sql.append(sql)
+            if self.fail == "region":
+                return _cp("", 1, "region boom")
+            lines = [f"rg_col\t{t}\t{c}" for t, cs in self.region_cols.items() for c in cs]
+            return _cp("\n".join(lines + ["end\t\t"]) + "\n")
         if "'nb_tbl'" in sql or "'nb_cnt'" in sql or "'nb_pol'" in sql:
             self.nb_sql.append(sql)
             return self._nb(sql)
@@ -1284,6 +1294,190 @@ def test_gate_docstring_has_the_run_list_and_the_exit_code():
     for f in GATE_DIR.iterdir():
         assert b"\r" not in f.read_bytes()
 
+
+
+# --- SPEC K: the gate refuses unlabelled region tables ----------------------------------
+
+R1, R2, R3 = cd.REGION_TABLES
+
+
+def _region_list(tmp_path, region=None, name="region.json", **over):
+    nation = {"signed_by": SIGNER, "signed_at": "2026-12-03", "tables": LOGISTICS_TABLES}
+    doc = {"accepted_nation_only": nation}
+    if region is not None:
+        body = {"signed_by": SIGNER, "signed_at": "2026-12-04", "tables": list(region)}
+        body.update(over)
+        doc["accepted_region_unlabelled"] = body
+    p = tmp_path / name
+    p.write_text(json.dumps(doc), encoding="utf-8", newline="\n")
+    return p
+
+
+def _rflags(lst):
+    return ["--gate", "--accepted-list", str(lst), "--stamp-deployment", "stamp", "--pep-deployment", "pep"]
+
+
+def _rgate(tmp_path, pol, capsys, lst, fake=None, **kw):
+    fake = fake or GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID, **kw)
+    return fake, go(tmp_path, pol, fake, *_rflags(lst), capsys=capsys)
+
+
+def test_k_a_file_with_both_sections_loads_and_the_region_tables_come_back(tmp_path):
+    lst = _region_list(tmp_path, [R1, R3])
+    assert cd.load_region_section(str(lst)) == frozenset({R1, R3})
+    assert cd.load_accepted_list(str(lst))[0] == frozenset(LOGISTICS_TABLES)
+
+
+def test_k_a_file_with_only_the_nation_section_has_an_empty_region_set(tmp_path):
+    assert cd.load_region_section(str(_region_list(tmp_path))) == frozenset()
+
+
+@pytest.mark.parametrize("table", ["asset_fielding", "no_such_table", "tactical_events"])
+def test_k_a_region_section_naming_another_table_is_forbidden(tmp_path, table):
+    lst = _region_list(tmp_path, [R1, table])
+    for fn in (cd.load_region_section, cd.load_accepted_list):
+        with pytest.raises(cd.Refusal) as e:
+            fn(str(lst))
+        assert "accepted_list_forbidden_table" in e.value.reason and table in e.value.reason
+        assert "region section" in e.value.reason
+
+
+@pytest.mark.parametrize("over,needle", [
+    ({"signed_by": ""}, "accepted_list_unsigned"),
+    ({"signed_by": "  "}, "accepted_list_unsigned"),
+    ({"signed_at": "04-12-2026"}, "accepted_list_malformed"),
+    ({"signed_at": "2026-13-45"}, "accepted_list_malformed"),
+    ({"tables": []}, "accepted_list_malformed"),
+    ({"tables": [R1, R1]}, "accepted_list_malformed"),
+    ({"tables": [R1, 7]}, "accepted_list_malformed"),
+])
+def test_k_a_bad_region_section_refuses_the_whole_list(tmp_path, over, needle):
+    lst = _region_list(tmp_path, [R1], **over)
+    for fn in (cd.load_region_section, cd.load_accepted_list):
+        with pytest.raises(cd.Refusal) as e:
+            fn(str(lst))
+        assert needle in e.value.reason
+        assert SIGNER not in e.value.reason
+
+
+def test_k_an_extra_top_level_key_is_malformed_and_names_both_shapes(tmp_path):
+    doc = json.loads(_region_list(tmp_path, [R1]).read_text(encoding="utf-8"))
+    doc["extra"] = {}
+    p = tmp_path / "extra.json"
+    p.write_text(json.dumps(doc), encoding="utf-8", newline="\n")
+    with pytest.raises(cd.Refusal) as e:
+        cd.load_accepted_list(str(p))
+    assert "accepted_list_malformed" in e.value.reason and "accepted_region_unlabelled" in e.value.reason
+
+
+def test_k_the_sha256_changes_when_only_the_region_section_changes(tmp_path):
+    a = cd.load_accepted_list(str(_region_list(tmp_path, [R1], name="a.json")))[1]
+    b = cd.load_accepted_list(str(_region_list(tmp_path, [R1, R2], name="b.json")))[1]
+    assert a != b
+
+
+def test_k_a_nation_only_policy_reads_no_region_table_and_exits_with_the_census(tmp_path, pol_nation_only, capsys):
+    fake = GateFake(rows=[asset("A1")], nb_policy=STORE_ID)
+    code, out, so, err = go(tmp_path, pol_nation_only, fake, *_rflags(_region_list(tmp_path)), capsys=capsys)
+    assert code == 0 and err == "" and fake.region_sql == []
+    assert not any("rg_col" in " ".join(c) for c in fake.calls)
+    assert ["gate", "region", "skipped", "nation_only_policy"] in _gate_lines(so)
+    g = result_json(out)["gate"]
+    assert g["region"] == {"checked": False, "tables": {}} and g["region_result"] == "pass"
+    assert "skipped: nation-only policy" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_k_all_three_listed_with_no_label_columns_passes_with_the_census_exit(tmp_path, pol, capsys):
+    lst = _region_list(tmp_path, [R1, R2, R3])
+    _, (code, out, so, err) = _rgate(tmp_path, pol, capsys, lst, region_cols={})
+    assert code == 0 and err == ""
+    lines = _gate_lines(so)
+    assert [["gate", "region", t, "listed"] for t in (R1, R2, R3)] == [l for l in lines if l[1] == "region"]
+    assert ["gate", "region_result", "pass"] in lines
+    assert lines.index(["gate", "region", R3, "listed"]) < lines.index(["gate", "region_result", "pass"])
+    g = result_json(out)["gate"]
+    assert g["region_result"] == "pass" and g["result"] == "pass"
+    assert g["region"] == {"checked": True, "tables": {R1: "listed", R2: "listed", R3: "listed"}}
+    assert f"| {R2} | listed |" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_k_all_three_listed_with_a_census_gap_still_exits_1(tmp_path, pol, capsys):
+    lst = _region_list(tmp_path, [R1, R2, R3])
+    _, (code, _, _, _) = _rgate(tmp_path, pol, capsys, lst, region_cols={},
+                                fake=GateFake(rows=[asset("A1")], nb_policy=STORE_ID, region_cols={}))
+    assert code == 1
+
+
+def test_k_two_listed_one_not_is_exit_4_naming_only_that_table(tmp_path, pol, capsys):
+    lst = _region_list(tmp_path, [R1, R3])
+    _, (code, out, so, err) = _rgate(tmp_path, pol, capsys, lst, region_cols={})
+    assert code == 4
+    assert f"REFUSED: region_table_unlabelled: ctx-a/ns-a tables={R2}" in err
+    assert R1 not in err and R3 not in err and "no_body_id_mismatch" not in err
+    g = result_json(out)["gate"]
+    assert g["region_result"] == "region_table_unlabelled" and g["result"] == "pass"
+    assert g["region"]["tables"][R2] == "unlabelled"
+    assert ["gate", "region_result", "region_table_unlabelled"] in _gate_lines(so)
+
+
+def test_k_none_listed_one_table_with_both_label_columns(tmp_path, pol, capsys):
+    cols = {R2: ["label_key", "label"], R1: [], R3: []}
+    _, (code, out, so, err) = _rgate(tmp_path, pol, capsys, _region_list(tmp_path), region_cols=cols)
+    assert code == 4
+    assert result_json(out)["gate"]["region"]["tables"] == {R1: "unlabelled", R2: "label_column",
+                                                            R3: "unlabelled"}
+    assert f"tables={R1},{R3}" in err
+
+
+def test_k_a_table_with_both_columns_and_also_listed_is_label_column(tmp_path, pol, capsys):
+    cols = {R1: ["label_key", "label"]}
+    _, (code, out, _, err) = _rgate(tmp_path, pol, capsys, _region_list(tmp_path, [R1, R2, R3]),
+                                    region_cols=cols)
+    assert code == 0 and result_json(out)["gate"]["region"]["tables"][R1] == "label_column"
+
+
+@pytest.mark.parametrize("have", ["label_key", "label"])
+def test_k_a_table_with_only_one_of_the_two_columns_is_not_label_column(tmp_path, pol, capsys, have):
+    cols = {R1: [have], R2: ["label_key", "label"], R3: ["label_key", "label"]}
+    _, (code, out, _, err) = _rgate(tmp_path, pol, capsys, _region_list(tmp_path), region_cols=cols)
+    assert code == 4 and f"tables={R1}" in err
+    assert result_json(out)["gate"]["region"]["tables"][R1] == "unlabelled"
+
+
+def test_k_a_no_body_mismatch_and_a_region_refusal_together_print_both_lines(tmp_path, pol, capsys):
+    fake = GateFake(pep_indexes=("index-b.json",), rows=GOOD_ROWS, nb_policy=STORE_ID, region_cols={})
+    _, (code, out, so, err) = _rgate(tmp_path, pol, capsys, _region_list(tmp_path), fake=fake)
+    assert code == 4
+    assert "REFUSED: no_body_id_mismatch" in err and "REFUSED: region_table_unlabelled" in err
+    g = result_json(out)["gate"]
+    assert g["result"] == "no_body_id_mismatch" and g["region_result"] == "region_table_unlabelled"
+
+
+def test_k_a_failed_region_read_is_exit_3_with_nothing_written(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID)
+    fake.fail = "region"
+    _, (code, out, so, err) = _rgate(tmp_path, pol, capsys, _region_list(tmp_path, [R1, R2, R3]), fake=fake)
+    assert code == 3 and "gate_unreadable: store region tables" in err
+    assert not out.exists()
+
+
+def test_k_the_region_read_is_one_read_only_select_of_constant_names(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID)
+    _rgate(tmp_path, pol, capsys, _region_list(tmp_path, [R1, R2, R3]), fake=fake)
+    assert len(fake.region_sql) == 1
+    sql = fake.region_sql[0]
+    assert sql.startswith(cd.RO_BEGIN) and sql.rstrip().endswith(cd.RO_END)
+    assert "table_schema = 'public'" in sql and all(f"'{t}'" in sql for t in cd.REGION_TABLES)
+    assert not re.search(r"\b(insert|update|delete|drop|alter|create)\b", sql, re.I)
+
+
+def test_k_the_signer_is_in_no_stdout_stderr_or_written_file(tmp_path, pol, capsys):
+    lst = _region_list(tmp_path, [R1])
+    _, (code, out, so, err) = _rgate(tmp_path, pol, capsys, lst, region_cols={})
+    assert code == 4
+    text = so + err + (out / "census.json").read_text(encoding="utf-8") + \
+        (out / "census.md").read_text(encoding="utf-8")
+    assert SIGNER not in text
 
 
 # ---------------------------------------------------------------------------
