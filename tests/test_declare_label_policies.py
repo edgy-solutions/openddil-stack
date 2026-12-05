@@ -113,7 +113,8 @@ def test_first_declare_inserts_both_rows_the_label_policy_row_and_activates():
     assert not plan.refusals and not plan.idle
     decl = plan.inserts[1]["declaration"]
     assert decl["policy_id"] == ACT
-    assert sorted(decl["dimensions"][0]) == ["has_author", "name", "owner", "type", "vocabulary"]
+    assert sorted(decl["dimensions"][0]) == ["has_author", "name", "owner", "type", "vocabulary",
+                                                "widen_roles"]
 
 
 def test_a_store_that_matches_is_all_unchanged_and_idle():
@@ -202,6 +203,7 @@ def _mut_pop_dimension(r):
     (_mut_pop_dimension, "dimension_added:nation"),    # the file has one the store lacks
     (lambda r: r["declaration"]["dimensions"][1].update(type="exclusionary"), "type:data_rights_holder"),
     (lambda r: r["declaration"]["dimensions"][1].update(owner="other-steward"), "owner:data_rights_holder"),
+    (lambda r: r["declaration"]["dimensions"][1].update(widen_roles=[]), "widen_roles:data_rights_holder"),
     (lambda r: r["declaration"]["dimensions"][0].update(has_author=False), "has_author:nation"),
     (lambda r: r.update(exports_4774=True), "exports_4774"),
     (lambda r: r.update(review_period="P90D"), "review_period"),
@@ -293,7 +295,7 @@ def _copied(s):
     r["policy_identifier"] = r["review_period"] = r["supersedes"] = None
     r["exports_4774"] = False
     for d in r["declaration"]["dimensions"]:
-        del d["owner"]
+        del d["owner"], d["widen_roles"]
     return r
 
 
