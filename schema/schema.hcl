@@ -2120,7 +2120,87 @@ table "egress_delivered_events" {
   }
 
   check "egress_delivered_events_outcome_check" {
-    expr = "outcome IN ('held', 'delivered')"
+    expr = "outcome IN ('held', 'delivered', 'failed', 'handed_off')"
+  }
+}
+
+table "egress_oneway_records" {
+  schema = schema.public
+
+  column "route" {
+    type = text
+    null = false
+  }
+  column "seq" {
+    type = bigint
+    null = false
+  }
+  column "key" {
+    type = text
+    null = false
+  }
+  column "kind" {
+    type = text
+    null = false
+  }
+  column "kind_version" {
+    type = text
+    null = true
+  }
+  column "label_key" {
+    type = text
+    null = false
+  }
+  column "label" {
+    type = jsonb
+    null = false
+  }
+  column "sha256" {
+    type = text
+    null = false
+  }
+  column "src_topic" {
+    type = text
+    null = false
+  }
+  column "src_partition" {
+    type = int
+    null = false
+  }
+  column "src_offset" {
+    type = bigint
+    null = false
+  }
+  column "recorded_at" {
+    type = timestamptz
+    null = false
+  }
+  column "handed_off_at" {
+    type = timestamptz
+    null = true
+  }
+  column "manifest_seq" {
+    type = bigint
+    null = true
+  }
+
+  primary_key {
+    columns = [column.route, column.seq]
+  }
+
+  index "egress_oneway_records_source_key" {
+    unique  = true
+    columns = [column.route, column.src_topic, column.src_partition, column.src_offset]
+  }
+
+  # The open batch: records handed off and not yet listed by a manifest.
+  index "egress_oneway_records_open_batch_idx" {
+    columns = [column.route, column.manifest_seq]
+    where   = "manifest_seq IS NULL"
+  }
+
+  check "egress_oneway_records_sha256_check" {
+    expr = "sha256 ~ '^[0-9a-f]{64}$'"
   }
 }
 
