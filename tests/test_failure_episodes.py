@@ -141,3 +141,53 @@ def test_red_ledger_alter_and_new_table_reported():
 def test_red_task_id_on_withheld_reported():
     planted = 'ALTER TABLE "public"."failure_episodes_withheld" ADD COLUMN "task_id" text NULL;'
     assert "column task_id" in slice_violations(_real_texts() + [planted])
+
+
+# Every spelling Postgres accepts for the three fenced statements. The first fence matched only the quoted,
+# schema-qualified form, so a migration written `CREATE TABLE IF NOT EXISTS` added two tables unseen.
+SEEN_CREATES = {
+    'CREATE TABLE IF NOT EXISTS "public"."episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+    "create table if not exists public.episode_tasks (id text not null);": "episode_tasks",
+    'CREATE TABLE "episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+    "CREATE TABLE episode_tasks (id text NOT NULL);": "episode_tasks",
+    'CREATE UNLOGGED TABLE "public"."episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+    "CREATE TEMPORARY TABLE IF NOT EXISTS episode_tasks (id text);": "episode_tasks",
+    'CREATE TABLE\n  IF NOT EXISTS\n  "public"."episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+}
+
+
+def test_red_every_create_table_spelling_reported():
+    for sql, name in SEEN_CREATES.items():
+        assert f"CREATE TABLE {name}" in slice_violations([sql]), sql
+
+
+def test_red_every_ledger_alter_spelling_reported():
+    for sql in (
+        'ALTER TABLE IF EXISTS "public"."egress_delivered_events" ADD COLUMN "x" text NULL;',
+        'ALTER TABLE ONLY "public"."egress_delivered_events" ADD COLUMN "x" text NULL;',
+        "ALTER TABLE egress_delivered_events ADD COLUMN x text NULL;",
+        "alter table public.egress_delivered_events add column x text null;",
+    ):
+        assert "ALTER TABLE egress_delivered_events" in slice_violations([sql]), sql
+
+
+def test_red_unquoted_task_column_reported():
+    planted = "ALTER TABLE failure_episodes_withheld ADD COLUMN IF NOT EXISTS task_state text NULL;"
+    assert "column task_state" in slice_violations([planted])
+
+
+def test_allowed_tables_in_every_spelling_pass():
+    for sql in (
+        'CREATE TABLE IF NOT EXISTS "public"."failure_episodes" ("episode_id" text NOT NULL);',
+        "CREATE TABLE failure_episodes_withheld (body_sha256 text NOT NULL);",
+    ):
+        assert slice_violations([sql]) == [], sql
+
+
+def test_comments_and_near_names_are_not_reported():
+    sql = (
+        '-- CREATE TABLE "public"."episode_tasks" would break the fence.\n'
+        "/* ALTER TABLE egress_delivered_events is out of scope. */\n"
+        'ALTER TABLE "public"."egress_delivered_events_archive" ADD COLUMN "subtask_ids" text NULL;\n'
+    )
+    assert slice_violations([sql]) == []
