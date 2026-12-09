@@ -101,16 +101,30 @@ def test_no_usage_meter_or_task_columns():
     assert not re.search(r'"[a-z_]*(rounds|moves|task)[a-z_]*" (text|int|jsonb|timestamptz)', MIGRATION)
 
 
+SQL_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
+# An optional schema, then the table name, each quoted or not. Group 1 is the table name.
+TABLE_NAME = r'(?:"?\w+"?\s*\.\s*)?"?(\w+)"?'
+CREATE_TABLE = re.compile(
+    r"\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    + TABLE_NAME,
+    re.I,
+)
+ALTER_TABLE = re.compile(r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?" + TABLE_NAME, re.I)
+TASK_COLUMN = re.compile(r'(?<![\w"])"?(task_id|task_status|task_state)"?(?![\w"])')
+
+
 def slice_violations(sql_texts):
-    """Violations of the slice fence over migration texts newer than FLOOR."""
+    """Violations of the slice fence over migration texts newer than FLOOR. Comments are dropped first, so prose
+    naming a table is not a statement."""
     out = []
     for text in sql_texts:
-        for m in re.finditer(r'CREATE\s+TABLE\s+"public"\."(\w+)"', text, re.I):
-            if m.group(1) not in ("failure_episodes", "failure_episodes_withheld"):
-                out.append(f"CREATE TABLE {m.group(1)}")
-        if re.search(r'ALTER\s+TABLE\s+"public"\."egress_delivered_events"', text, re.I):
+        sql = SQL_COMMENT.sub(" ", text)
+        for m in CREATE_TABLE.finditer(sql):
+            if m.group(1).lower() not in ("failure_episodes", "failure_episodes_withheld"):
+                out.append(f"CREATE TABLE {m.group(1).lower()}")
+        if any(m.group(1).lower() == "egress_delivered_events" for m in ALTER_TABLE.finditer(sql)):
             out.append("ALTER TABLE egress_delivered_events")
-        for m in re.finditer(r'"(task_id|task_status|task_state)"', text):
+        for m in TASK_COLUMN.finditer(sql):
             out.append(f"column {m.group(1)}")
     return out
 
