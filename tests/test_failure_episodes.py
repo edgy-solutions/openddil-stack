@@ -115,11 +115,20 @@ def slice_violations(sql_texts):
     return out
 
 
+# The one-way egress increment (ADR-0061 section 5) widens the ledger's outcome CHECK and adds two tables. These two
+# files are the fence's only exception, and test_one_way_exception_is_exactly_its_own_changes pins what they may add.
+ONE_WAY = {
+    "20261209000000_egress_handed_off.sql": [
+        "CREATE TABLE egress_oneway_records", "ALTER TABLE egress_delivered_events"],
+    "20261209000100_egress_manifests.sql": ["CREATE TABLE egress_manifests"],
+}
+
+
 def _real_texts():
     return [
         p.read_text(encoding="utf-8")
         for p in sorted(MIG_DIR.glob("*.sql"))
-        if p.name.split("_")[0] > FLOOR
+        if p.name.split("_")[0] > FLOOR and p.name not in ONE_WAY
     ]
 
 
@@ -127,6 +136,11 @@ def test_real_tree_has_no_violations():
     texts = _real_texts()
     assert texts
     assert slice_violations(texts) == []
+
+
+def test_one_way_exception_is_exactly_its_own_changes():
+    for name, allowed in ONE_WAY.items():
+        assert sorted(slice_violations([(MIG_DIR / name).read_text(encoding="utf-8")])) == sorted(allowed), name
 
 
 def test_red_ledger_alter_and_new_table_reported():
