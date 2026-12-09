@@ -2204,6 +2204,69 @@ table "egress_oneway_records" {
   }
 }
 
+table "egress_manifests" {
+  schema = schema.public
+
+  column "route" {
+    type = text
+    null = false
+  }
+  column "seq" {
+    type = bigint
+    null = false
+  }
+  column "sha256" {
+    type = text
+    null = false
+  }
+  column "prev_sha256" {
+    type = text
+    null = false
+  }
+  column "label_key" {
+    type = text
+    null = true
+  }
+  column "heartbeat" {
+    type = boolean
+    null = false
+  }
+  column "count" {
+    type = int
+    null = false
+  }
+  column "body" {
+    type = jsonb
+    null = false
+  }
+  column "state" {
+    type = text
+    null = false
+  }
+  column "created_at" {
+    type = timestamptz
+    null = false
+  }
+  column "sent_at" {
+    type = timestamptz
+    null = true
+  }
+
+  primary_key {
+    columns = [column.route, column.seq]
+  }
+
+  check "egress_manifests_state_check" {
+    expr = "state IN ('pending', 'sent', 'refused')"
+  }
+  check "egress_manifests_sha256_check" {
+    expr = "sha256 ~ '^[0-9a-f]{64}$'"
+  }
+  check "egress_manifests_prev_sha256_check" {
+    expr = "prev_sha256 ~ '^[0-9a-f]{64}$'"
+  }
+}
+
 table "asset_declaration" {
   schema = schema.public
 
