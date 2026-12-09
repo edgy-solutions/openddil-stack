@@ -15,6 +15,15 @@
 --
 -- label_key is NULL for a heartbeat, whose label is the route's declared
 -- label. There is no prune in this increment.
+--
+-- Atlas applies migrations with --tx-mode none, so this file carries its own
+-- transaction. The lock and statement timeouts are SET LOCAL and end at COMMIT.
+
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
+-- count is at most the route's manifest.every_records (1..1000).
 CREATE TABLE "public"."egress_manifests" (
   "route"       text NOT NULL,
   "seq"         bigint NOT NULL,
@@ -22,6 +31,7 @@ CREATE TABLE "public"."egress_manifests" (
   "prev_sha256" text NOT NULL,
   "label_key"   text NULL,
   "heartbeat"   boolean NOT NULL,
+  -- squawk-ignore prefer-bigint-over-int
   "count"       int NOT NULL,
   "body"        jsonb NOT NULL,
   "state"       text NOT NULL,
@@ -32,3 +42,5 @@ CREATE TABLE "public"."egress_manifests" (
   CONSTRAINT "egress_manifests_sha256_check" CHECK ("sha256" ~ '^[0-9a-f]{64}$'),
   CONSTRAINT "egress_manifests_prev_sha256_check" CHECK ("prev_sha256" ~ '^[0-9a-f]{64}$')
 );
+
+COMMIT;
