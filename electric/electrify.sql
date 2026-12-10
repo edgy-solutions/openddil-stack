@@ -259,6 +259,18 @@ BEGIN
 END
 $$;
 
+-- site_declaration: the PEP reads it for GET /declarations/site and for a supersede (ADR-0055 section 1a), labelled with its nation, so it may be served.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'electric_publication' AND tablename = 'site_declaration'
+  ) THEN
+    ALTER PUBLICATION electric_publication ADD TABLE public.site_declaration;
+  END IF;
+END
+$$;
+
 -- asset_correlation: serial to asset id, labelled with its nation (ADR-0050), so it may be served.
 DO $$
 BEGIN

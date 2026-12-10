@@ -762,40 +762,6 @@ def test_pg_the_wrapper_with_an_insert_is_refused_in_a_table_that_exists():
         lbv._run_psql(drop)
 
 
-SITE_TABLE = """
-CREATE TABLE site_declaration (
-  declaration_id text PRIMARY KEY,
-  kind text NOT NULL CHECK (kind IN ('site','rule','exemption')),
-  scope_kind text CHECK (scope_kind IN ('edge','tier','logistics-site')),
-  scope_id text,
-  records text[] CHECK (records <@ ARRAY['entity','logistics','spares']),
-  match jsonb,
-  asset_id text,
-  originator_nation text,
-  releasable_to text[],
-  declared_by text NOT NULL,
-  declared_at timestamptz NOT NULL,
-  declared_role text NOT NULL,
-  reason text NOT NULL,
-  status text NOT NULL CHECK (status IN ('active','withdrawn')),
-  supersedes text,
-  edge_id text NOT NULL,
-  region_id text,
-  owning_tier text NOT NULL,
-  updated_at timestamptz NOT NULL DEFAULT now(),
-  dims jsonb,
-  declared_under text,
-  CHECK (dims IS NULL OR (jsonb_typeof(dims) = 'object' AND NOT dims ? 'nation')),
-  CHECK (kind <> 'exemption' OR (dims IS NULL AND declared_under IS NULL)),
-  CHECK (dims IS NULL OR declared_under IS NOT NULL),
-  CHECK (kind <> 'rule' OR match IS NOT NULL),
-  CHECK (kind <> 'exemption' OR (asset_id IS NOT NULL AND originator_nation IS NULL)),
-  CHECK (kind = 'exemption' OR (scope_kind IS NOT NULL AND originator_nation IS NOT NULL
-                                 AND cardinality(records) > 0))
-);
-"""
-
-
 def _asset_row(id_: str, dims: dict | None) -> str:
     cols = "dims, declared_under" if dims is not None else "dims"
     vals = (f"{lbv._jb(dims)}, 'example'" if dims is not None else "NULL")
@@ -839,8 +805,7 @@ PG_SITES = [("ps_site", "site", "active", {"data_rights_holder": ["H1"]}),
 
 
 def _pg_setup() -> str:
-    lines = [SITE_TABLE]
-    lines += [_asset_row(i, d) for i, d in PG_ASSETS.items()]
+    lines = [_asset_row(i, d) for i, d in PG_ASSETS.items()]
     lines += [_site_row(*r) for r in PG_SITES]
     return "\n".join(lines)
 
