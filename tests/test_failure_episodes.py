@@ -136,12 +136,24 @@ LABEL_KEY_COMPAT = {
         "CREATE TABLE label_policy", "CREATE TABLE label_registry"],
 }
 
+# Named exception, proposed in the same form (stack #9): the asset identity migration (ADR-0056 first
+# increment, renamed 9 December to sort after the label migrations) adds its six tables and nothing else
+# the fence reports.
+ASSET_IDENTITY = {
+    "20261210000000_asset_identity.sql": [
+        "CREATE TABLE alias_scheme", "CREATE TABLE asset_identity", "CREATE TABLE asset_alias",
+        "CREATE TABLE asset_binding", "CREATE TABLE identity_equivalence", "CREATE TABLE identity_conflict"],
+}
+
+# Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **ASSET_IDENTITY}
+
 
 def _real_texts():
     return [
         p.read_text(encoding="utf-8")
         for p in sorted(MIG_DIR.glob("*.sql"))
-        if p.name.split("_")[0] > FLOOR and p.name not in LABEL_KEY_COMPAT
+        if p.name.split("_")[0] > FLOOR and p.name not in EXCEPTIONS
     ]
 
 
@@ -151,8 +163,8 @@ def test_real_tree_has_no_violations():
     assert slice_violations(texts) == []
 
 
-def test_label_key_compat_exception_is_exactly_its_own_changes():
-    for name, allowed in LABEL_KEY_COMPAT.items():
+def test_each_exception_is_exactly_its_own_changes():
+    for name, allowed in EXCEPTIONS.items():
         assert name.split("_")[0] > FLOOR, name
         assert sorted(slice_violations([(MIG_DIR / name).read_text(encoding="utf-8")])) == sorted(allowed), name
 
