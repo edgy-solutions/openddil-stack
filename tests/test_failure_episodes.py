@@ -68,7 +68,9 @@ def test_withheld_table_declared_and_migrated():
     for c in WITHHELD:
         assert f'"{c}" ' in MIGRATION, c
         assert f'column "{c}"' in block, c
-    assert block.count("  column ") == len(WITHHELD)
+    # released_at is added by a later migration (20261211000000_failure_episodes_withheld_released.sql).
+    assert 'column "released_at"' in block
+    assert block.count("  column ") == len(WITHHELD) + 1
     assert 'PRIMARY KEY ("body_sha256", "stage", "reason")' in MIGRATION
     assert "columns = [column.body_sha256, column.stage, column.reason]" in block
     assert '"idx_failure_episodes_withheld_asset_id"' in MIGRATION
