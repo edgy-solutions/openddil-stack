@@ -1697,7 +1697,8 @@ def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys)
         run = _PgRun(dsn, ALL_DEPS)
         code, out, so, err = go(tmp_path, pol, run, "--site-dims-read", capsys=capsys)
         assert code == 1, err
-        assert len(run.sqls) == 6 and all("READ ONLY" in s for s in run.sqls)
+        # 8: shape, counts before (2 tables), census, no-body shape and counts (C-3), counts after (2); all READ ONLY.
+        assert len(run.sqls) == 8 and all("READ ONLY" in s for s in run.sqls)
         assert _state_of_every_table(dsn) == before
         counts = {"asset_declaration": len(PG_ASSETS), "site_declaration": len(PG_SITES)}
         assert result_json(out)["row_counts"] == {"before": counts, "after": counts, "changed": []}
