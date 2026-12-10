@@ -14,9 +14,12 @@
 -- A site declaration always states its release, even when it is {}.
 --
 -- Additive: one new table and its index. Nothing existing is changed.
+-- lock_timeout 5 s fails the file cleanly if a lock is held; statement_timeout
+-- 60 s bounds any one statement (squawk: require-statement-timeout).
 
 BEGIN;
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
 
 CREATE TABLE IF NOT EXISTS "public"."site_declaration" (
   "declaration_id" text NOT NULL,
