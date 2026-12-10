@@ -2858,6 +2858,13 @@ table "failure_episodes_withheld" {
     default = 1
   }
 
+  # Set when the same close (episode_id, detected_at) is seen in
+  # failure_episodes. NULL = still withheld.
+  column "released_at" {
+    type = timestamptz
+    null = true
+  }
+
   primary_key {
     columns = [column.body_sha256, column.stage, column.reason]
   }
