@@ -129,11 +129,19 @@ def slice_violations(sql_texts):
     return out
 
 
+# Named exception (ruling 9 December): the label-key compat migration adds the two label tables and nothing
+# else the fence reports. It is excluded from the real-tree check and pinned to exactly those two.
+LABEL_KEY_COMPAT = {
+    "20261121000000_label_key_compat_columns.sql": [
+        "CREATE TABLE label_policy", "CREATE TABLE label_registry"],
+}
+
+
 def _real_texts():
     return [
         p.read_text(encoding="utf-8")
         for p in sorted(MIG_DIR.glob("*.sql"))
-        if p.name.split("_")[0] > FLOOR
+        if p.name.split("_")[0] > FLOOR and p.name not in LABEL_KEY_COMPAT
     ]
 
 
@@ -141,6 +149,12 @@ def test_real_tree_has_no_violations():
     texts = _real_texts()
     assert texts
     assert slice_violations(texts) == []
+
+
+def test_label_key_compat_exception_is_exactly_its_own_changes():
+    for name, allowed in LABEL_KEY_COMPAT.items():
+        assert name.split("_")[0] > FLOOR, name
+        assert sorted(slice_violations([(MIG_DIR / name).read_text(encoding="utf-8")])) == sorted(allowed), name
 
 
 def test_red_ledger_alter_and_new_table_reported():
