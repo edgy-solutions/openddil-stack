@@ -2452,7 +2452,7 @@ table "asset_declaration" {
   }
 
   check "asset_declaration_source_check" {
-    expr = "source IN ('declare', 'expect-confirm')"
+    expr = "source IN ('declare', 'expect-confirm', 'amend-dims')"
   }
 
   # lk1 label key and body (DESIGN-2026-11-06 section 1.3), set by the
@@ -2488,6 +2488,112 @@ table "asset_declaration" {
   }
 
   check "asset_declaration_dims_check" {
+    expr = "dims IS NULL OR (jsonb_typeof(dims) = 'object' AND NOT (dims ? 'nation'))"
+  }
+
+  # The reason an amend-dims record gave; NULL for a first declaration
+  # (migration 20261204000000).
+  column "amend_reason" {
+    type = text
+    null = true
+  }
+}
+
+# -----------------------------------------------------------------------------
+# asset_declaration_history -- replaced asset declaration records, never pruned;
+# the current record is in asset_declaration (migration 20261204000000).
+# Store-only: not published, no PEP route.
+# -----------------------------------------------------------------------------
+table "asset_declaration_history" {
+  schema = schema.public
+
+  column "asset_id" {
+    type = text
+    null = false
+  }
+
+  column "serial" {
+    type = text
+    null = true
+  }
+
+  column "unit" {
+    type = text
+    null = false
+  }
+
+  column "originator_nation" {
+    type = text
+    null = false
+  }
+
+  column "releasable_to" {
+    type = sql("text[]")
+    null = false
+    default = sql("'{}'")
+  }
+
+  column "baseline_id" {
+    type = text
+    null = true
+  }
+
+  column "declared_by" {
+    type = text
+    null = false
+  }
+
+  column "declared_at" {
+    type = timestamptz
+    null = false
+  }
+
+  column "source" {
+    type = text
+    null = false
+  }
+
+  column "edge_id" {
+    type = text
+    null = false
+  }
+
+  column "region_id" {
+    type = text
+    null = true
+  }
+
+  column "owning_tier" {
+    type = text
+    null = false
+  }
+
+  column "dims" {
+    type = jsonb
+    null = true
+  }
+
+  column "declared_under" {
+    type = text
+    null = true
+  }
+
+  column "amend_reason" {
+    type = text
+    null = true
+  }
+
+  column "replaced_at" {
+    type = timestamptz
+    null = false
+    default = sql("now()")
+  }
+
+  primary_key {
+    columns = [column.asset_id, column.declared_at]
+  }
+
+  check "asset_declaration_history_dims_check" {
     expr = "dims IS NULL OR (jsonb_typeof(dims) = 'object' AND NOT (dims ? 'nation'))"
   }
 }
@@ -2557,7 +2663,7 @@ table "asset_correlation" {
   }
 
   check "asset_correlation_source_check" {
-    expr = "source IN ('declare', 'expect-confirm')"
+    expr = "source IN ('declare', 'expect-confirm', 'amend-dims')"
   }
 
   # lk1 label key and body (DESIGN-2026-11-06 section 1.3), set by the
