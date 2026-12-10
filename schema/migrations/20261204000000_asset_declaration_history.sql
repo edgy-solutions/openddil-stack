@@ -15,10 +15,17 @@
 --       passes now.
 --
 -- Additive: no table, column or row is dropped or changed. Each widened check
--- replaces the one of the same name, in this transaction, NOT VALID and then
--- validated, so the scan runs under SHARE UPDATE EXCLUSIVE. lock_timeout 5 s
--- fails the file cleanly if a table is held; statement_timeout 60 s bounds one
--- validation.
+-- replaces the one of the same name in this one transaction: DROP CONSTRAINT,
+-- ADD ... NOT VALID, then VALIDATE. DROP and ADD take ACCESS EXCLUSIVE on the
+-- table and hold it to COMMIT, so the validation scan runs under that lock,
+-- not SHARE UPDATE EXCLUSIVE. Both are declaration tables, written once per
+-- declaration, not per record, so the scan is short. No session ever sees the
+-- table without a check: DDL is transactional, and the new check admits every
+-- row the old one did. Splitting the file into two transactions would let a
+-- failed VALIDATE leave the file half applied, so the DROP statements carry
+-- squawk-ignore for ban-drop-constraint and the VALIDATE statements for
+-- constraint-missing-not-valid. lock_timeout 5 s fails the file cleanly if a
+-- table is held; statement_timeout 60 s bounds one validation.
 
 BEGIN;
 SET LOCAL lock_timeout = '5s';
@@ -56,16 +63,20 @@ ALTER TABLE "public"."asset_declaration"
 COMMENT ON COLUMN "public"."asset_declaration"."amend_reason"
   IS 'The reason the amend-dims record gave; NULL for a first declaration.';
 
+-- squawk-ignore ban-drop-constraint
 ALTER TABLE "public"."asset_declaration" DROP CONSTRAINT IF EXISTS "asset_declaration_source_check";
 ALTER TABLE "public"."asset_declaration"
   ADD CONSTRAINT "asset_declaration_source_check"
   CHECK (source IN ('declare', 'expect-confirm', 'amend-dims')) NOT VALID;
+-- squawk-ignore constraint-missing-not-valid
 ALTER TABLE "public"."asset_declaration" VALIDATE CONSTRAINT "asset_declaration_source_check";
 
+-- squawk-ignore ban-drop-constraint
 ALTER TABLE "public"."asset_correlation" DROP CONSTRAINT IF EXISTS "asset_correlation_source_check";
 ALTER TABLE "public"."asset_correlation"
   ADD CONSTRAINT "asset_correlation_source_check"
   CHECK (source IN ('declare', 'expect-confirm', 'amend-dims')) NOT VALID;
+-- squawk-ignore constraint-missing-not-valid
 ALTER TABLE "public"."asset_correlation" VALIDATE CONSTRAINT "asset_correlation_source_check";
 
 COMMIT;
