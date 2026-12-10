@@ -55,9 +55,14 @@
 --
 -- TRANSACTION, LOCKS AND TIMEOUTS
 -- Atlas applies with --tx-mode none, so this file carries its own
--- BEGIN/COMMIT. ADD COLUMN with no default is a catalog change under a brief
--- ACCESS EXCLUSIVE lock; each CHECK is added NOT VALID and then validated, so
--- the table scan runs under SHARE UPDATE EXCLUSIVE, not a write-blocking lock.
+-- BEGIN/COMMIT. ADD COLUMN with no default is a catalog change under an
+-- ACCESS EXCLUSIVE lock, held to COMMIT like every lock in the file. Each CHECK
+-- is added NOT VALID and validated in the same transaction: both columns are
+-- new in this file and NULL on every row, so each check holds trivially and the
+-- scan runs under the lock already held. A separate transaction would not
+-- shorten any lock that matters here, and would split the file's one
+-- transaction, so the two VALIDATE statements carry squawk-ignore for
+-- constraint-missing-not-valid.
 -- lock_timeout 5 s fails the file cleanly if a table is held; statement_timeout
 -- 60 s bounds one validation (squawk: require-lock-timeout,
 -- require-statement-timeout). No function has an EXCEPTION block, which would
@@ -83,6 +88,7 @@ ALTER TABLE "public"."asset_declaration"
 ALTER TABLE "public"."asset_declaration"
   ADD CONSTRAINT "asset_declaration_dims_check"
   CHECK ("dims" IS NULL OR (jsonb_typeof("dims") = 'object' AND NOT ("dims" ? 'nation'))) NOT VALID;
+-- squawk-ignore constraint-missing-not-valid
 ALTER TABLE "public"."asset_declaration" VALIDATE CONSTRAINT "asset_declaration_dims_check";
 
 COMMENT ON COLUMN "public"."asset_declaration"."dims"
@@ -96,6 +102,7 @@ ALTER TABLE "public"."label_policy"
 ALTER TABLE "public"."label_policy"
   ADD CONSTRAINT "label_policy_declaration_check"
   CHECK ("declaration" IS NULL OR "declaration" ->> 'policy_id' = "policy_id") NOT VALID;
+-- squawk-ignore constraint-missing-not-valid
 ALTER TABLE "public"."label_policy" VALIDATE CONSTRAINT "label_policy_declaration_check";
 
 COMMENT ON COLUMN "public"."label_policy"."declaration"
