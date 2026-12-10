@@ -1,0 +1,9 @@
+{
+  "policy_set": {
+    "active": "not-nation-only.json",
+    "no_body": "not-nation-only.json",
+    "files": [
+      "not-nation-only.json"
+    ]
+  }
+}

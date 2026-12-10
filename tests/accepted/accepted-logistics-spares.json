@@ -1,0 +1,7 @@
+{
+  "accepted_nation_only": {
+    "signed_by": "test-fixture-signer",
+    "signed_at": "2026-12-03",
+    "tables": ["asset_fielding", "asset_logistics_status", "parts_availability"]
+  }
+}
