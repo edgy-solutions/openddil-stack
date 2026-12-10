@@ -170,8 +170,15 @@ def test_a_failed_apply_leaves_nothing_and_the_retry_completes(fresh_db, held):
         reader.release()
     rc, out, secs = _atlas(fresh_db, 1)
     runs.append((3, "lock released", rc, out, secs, _revision(fresh_db), _schema(fresh_db)))
+    # Files that sort after this one are not this test's subject. When there are any, the
+    # further apply runs them and must neither fail nor undo what the retry made, and one more
+    # apply after that must find nothing pending.
+    later = sorted(p.name for p in MIGRATIONS.glob("*.sql") if p.name > TARGET_FILE.name)
+    if later:
+        rc, out, secs = _atlas(fresh_db)
+        runs.append((4, "%d later files" % len(later), rc, out, secs, _revision(fresh_db), _schema(fresh_db)))
     rc, out, secs = _atlas(fresh_db)
-    runs.append((4, "nothing pending", rc, out, secs, _revision(fresh_db), _schema(fresh_db)))
+    runs.append((len(runs) + 1, "nothing pending", rc, out, secs, _revision(fresh_db), _schema(fresh_db)))
 
     for attempt, what, rc, out, secs, rev, now in runs:
         tail = [l for l in out.splitlines() if l.strip()][-2:]
@@ -205,5 +212,11 @@ def test_a_failed_apply_leaves_nothing_and_the_retry_completes(fresh_db, held):
         assert "tab " + t in after, "missing after the retry: table %s" % t
     for f in NEW_FUNCTIONS:
         assert "fn " + f in after, "missing after the retry: function %s" % f
-    _, _, rc4, out4, _, _, now4 = runs[3]
-    assert rc4 == 0 and now4 == after, "a further apply changed something:\n%s" % out4[-1500:]
+    if later:
+        _, _, rc4, out4, _, rev4, now4 = runs[3]
+        assert rc4 == 0, "applying the %d later files failed:\n%s" % (len(later), out4[-1500:])
+        assert not after - now4, "the later files removed %s" % sorted(after - now4)[:12]
+        assert rev4 == rev, "the later files changed %s's revision row: %s" % (TARGET, json.dumps(rev4))
+        after = now4
+    _, _, rc5, out5, _, _, now5 = runs[-1]
+    assert rc5 == 0 and now5 == after, "a further apply changed something:\n%s" % out5[-1500:]
