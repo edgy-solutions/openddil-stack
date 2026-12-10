@@ -20,7 +20,7 @@ from asset_registry_service.vendor.openddil_identity import Identity, lookup_key
 
 from .identity_support import MIGRATIONS, REPO_ROOT, SEEDED_SCHEMES, SIX_TABLES
 
-MIGRATION = MIGRATIONS / "20261122000000_asset_identity.sql"
+MIGRATION = MIGRATIONS / "20261210000000_asset_identity.sql"
 
 # The migration's four scheme namespaces, and the lookup keys that follow from them. The keys
 # are written out below so a change to either side is a visible diff, then checked against
@@ -65,7 +65,7 @@ def test_lookup_key_vectors_python_half():
 def test_migration_namespaces_are_fixed_literals_not_derived():
     text = MIGRATION.read_text(encoding="utf-8")
     rows = re.findall(
-        r"\('(\w+)', '[^']*', '[^']*', '([0-9a-f-]{36})', now\(\), 'migration 20261122000000'\)", text
+        r"\('(\w+)', '[^']*', '[^']*', '([0-9a-f-]{36})', now\(\), 'migration 20261210000000'\)", text
     )
     assert tuple(r[0] for r in rows) == SEEDED_SCHEMES
     spaces = {r[0]: uuid.UUID(r[1]) for r in rows}

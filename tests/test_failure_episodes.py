@@ -101,34 +101,59 @@ def test_no_usage_meter_or_task_columns():
     assert not re.search(r'"[a-z_]*(rounds|moves|task)[a-z_]*" (text|int|jsonb|timestamptz)', MIGRATION)
 
 
-# The tables this slice may create, plus the six of the asset identity migration
-# (20261122000000, ADR-0056 first increment), a later and separate slice.
-ALLOWED_TABLES = (
-    "failure_episodes", "failure_episodes_withheld",
-    "alias_scheme", "asset_identity", "asset_alias", "asset_binding",
-    "identity_equivalence", "identity_conflict",
+SQL_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.S)
+# An optional schema, then the table name, each quoted or not. Group 1 is the table name.
+TABLE_NAME = r'(?:"?\w+"?\s*\.\s*)?"?(\w+)"?'
+CREATE_TABLE = re.compile(
+    r"\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    + TABLE_NAME,
+    re.I,
 )
+ALTER_TABLE = re.compile(r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?" + TABLE_NAME, re.I)
+TASK_COLUMN = re.compile(r'(?<![\w"])"?(task_id|task_status|task_state)"?(?![\w"])')
 
 
 def slice_violations(sql_texts):
-    """Violations of the slice fence over migration texts newer than FLOOR."""
+    """Violations of the slice fence over migration texts newer than FLOOR. Comments are dropped first, so prose
+    naming a table is not a statement."""
     out = []
     for text in sql_texts:
-        for m in re.finditer(r'CREATE\s+TABLE\s+"public"\."(\w+)"', text, re.I):
-            if m.group(1) not in ALLOWED_TABLES:
-                out.append(f"CREATE TABLE {m.group(1)}")
-        if re.search(r'ALTER\s+TABLE\s+"public"\."egress_delivered_events"', text, re.I):
+        sql = SQL_COMMENT.sub(" ", text)
+        for m in CREATE_TABLE.finditer(sql):
+            if m.group(1).lower() not in ("failure_episodes", "failure_episodes_withheld"):
+                out.append(f"CREATE TABLE {m.group(1).lower()}")
+        if any(m.group(1).lower() == "egress_delivered_events" for m in ALTER_TABLE.finditer(sql)):
             out.append("ALTER TABLE egress_delivered_events")
-        for m in re.finditer(r'"(task_id|task_status|task_state)"', text):
+        for m in TASK_COLUMN.finditer(sql):
             out.append(f"column {m.group(1)}")
     return out
+
+
+# Named exception (ruling 9 December): the label-key compat migration adds the two label tables and nothing
+# else the fence reports. It is excluded from the real-tree check and pinned to exactly those two.
+LABEL_KEY_COMPAT = {
+    "20261121000000_label_key_compat_columns.sql": [
+        "CREATE TABLE label_policy", "CREATE TABLE label_registry"],
+}
+
+# Named exception, proposed in the same form (stack #9): the asset identity migration (ADR-0056 first
+# increment, renamed 9 December to sort after the label migrations) adds its six tables and nothing else
+# the fence reports.
+ASSET_IDENTITY = {
+    "20261210000000_asset_identity.sql": [
+        "CREATE TABLE alias_scheme", "CREATE TABLE asset_identity", "CREATE TABLE asset_alias",
+        "CREATE TABLE asset_binding", "CREATE TABLE identity_equivalence", "CREATE TABLE identity_conflict"],
+}
+
+# Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **ASSET_IDENTITY}
 
 
 def _real_texts():
     return [
         p.read_text(encoding="utf-8")
         for p in sorted(MIG_DIR.glob("*.sql"))
-        if p.name.split("_")[0] > FLOOR
+        if p.name.split("_")[0] > FLOOR and p.name not in EXCEPTIONS
     ]
 
 
@@ -136,6 +161,12 @@ def test_real_tree_has_no_violations():
     texts = _real_texts()
     assert texts
     assert slice_violations(texts) == []
+
+
+def test_each_exception_is_exactly_its_own_changes():
+    for name, allowed in EXCEPTIONS.items():
+        assert name.split("_")[0] > FLOOR, name
+        assert sorted(slice_violations([(MIG_DIR / name).read_text(encoding="utf-8")])) == sorted(allowed), name
 
 
 def test_red_ledger_alter_and_new_table_reported():
@@ -150,3 +181,53 @@ def test_red_ledger_alter_and_new_table_reported():
 def test_red_task_id_on_withheld_reported():
     planted = 'ALTER TABLE "public"."failure_episodes_withheld" ADD COLUMN "task_id" text NULL;'
     assert "column task_id" in slice_violations(_real_texts() + [planted])
+
+
+# Every spelling Postgres accepts for the three fenced statements. The first fence matched only the quoted,
+# schema-qualified form, so a migration written `CREATE TABLE IF NOT EXISTS` added two tables unseen.
+SEEN_CREATES = {
+    'CREATE TABLE IF NOT EXISTS "public"."episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+    "create table if not exists public.episode_tasks (id text not null);": "episode_tasks",
+    'CREATE TABLE "episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+    "CREATE TABLE episode_tasks (id text NOT NULL);": "episode_tasks",
+    'CREATE UNLOGGED TABLE "public"."episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+    "CREATE TEMPORARY TABLE IF NOT EXISTS episode_tasks (id text);": "episode_tasks",
+    'CREATE TABLE\n  IF NOT EXISTS\n  "public"."episode_tasks" ("id" text NOT NULL);': "episode_tasks",
+}
+
+
+def test_red_every_create_table_spelling_reported():
+    for sql, name in SEEN_CREATES.items():
+        assert f"CREATE TABLE {name}" in slice_violations([sql]), sql
+
+
+def test_red_every_ledger_alter_spelling_reported():
+    for sql in (
+        'ALTER TABLE IF EXISTS "public"."egress_delivered_events" ADD COLUMN "x" text NULL;',
+        'ALTER TABLE ONLY "public"."egress_delivered_events" ADD COLUMN "x" text NULL;',
+        "ALTER TABLE egress_delivered_events ADD COLUMN x text NULL;",
+        "alter table public.egress_delivered_events add column x text null;",
+    ):
+        assert "ALTER TABLE egress_delivered_events" in slice_violations([sql]), sql
+
+
+def test_red_unquoted_task_column_reported():
+    planted = "ALTER TABLE failure_episodes_withheld ADD COLUMN IF NOT EXISTS task_state text NULL;"
+    assert "column task_state" in slice_violations([planted])
+
+
+def test_allowed_tables_in_every_spelling_pass():
+    for sql in (
+        'CREATE TABLE IF NOT EXISTS "public"."failure_episodes" ("episode_id" text NOT NULL);',
+        "CREATE TABLE failure_episodes_withheld (body_sha256 text NOT NULL);",
+    ):
+        assert slice_violations([sql]) == [], sql
+
+
+def test_comments_and_near_names_are_not_reported():
+    sql = (
+        '-- CREATE TABLE "public"."episode_tasks" would break the fence.\n'
+        "/* ALTER TABLE egress_delivered_events is out of scope. */\n"
+        'ALTER TABLE "public"."egress_delivered_events_archive" ADD COLUMN "subtask_ids" text NULL;\n'
+    )
+    assert slice_violations([sql]) == []

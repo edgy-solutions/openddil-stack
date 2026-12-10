@@ -77,7 +77,7 @@ def test_schema_constraints(pg_dsn):
             row = await conn.fetchrow("SELECT owner FROM public.alias_scheme WHERE scheme = 'asset_id'")
             assert row["owner"] == "deployment"
             assert await conn.fetchval(
-                "SELECT bool_and(registered_by = 'migration 20261122000000') FROM public.alias_scheme"
+                "SELECT bool_and(registered_by = 'migration 20261210000000') FROM public.alias_scheme"
             )
         a = await plant_identity(pool, {"serial": "SN-TEST-X"})
         b = await plant_identity(pool, {})

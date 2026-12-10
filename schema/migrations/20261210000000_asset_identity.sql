@@ -86,10 +86,10 @@ CREATE TABLE "public"."identity_conflict" (
 );
 
 INSERT INTO "public"."alias_scheme" ("scheme", "owner", "value_form", "namespace", "registered_at", "registered_by") VALUES
-  ('asset_id', 'deployment', 'opaque text, never parsed (ADR-0047)', 'b9e2aa09-1434-4a82-b59e-f149e9a3f5d2', now(), 'migration 20261122000000'),
-  ('serial', 'declarant', 'opaque text, as the declaration carries it', '3e77136b-26ce-4947-85b8-6ab6fc2012d5', now(), 'migration 20261122000000'),
-  ('identity', 'registry', 'urn:uuid:<uuid>, the alias a merged identity leaves on its survivor', 'e0bc965c-1ab8-4c0f-9c7b-8f4f546c0c5e', now(), 'migration 20261122000000'),
-  ('uii', 'declarant', 'opaque text, as the declaration carries it', '45c19c89-c3b1-40ef-81c8-85f16302c4dd', now(), 'migration 20261122000000');
+  ('asset_id', 'deployment', 'opaque text, never parsed (ADR-0047)', 'b9e2aa09-1434-4a82-b59e-f149e9a3f5d2', now(), 'migration 20261210000000'),
+  ('serial', 'declarant', 'opaque text, as the declaration carries it', '3e77136b-26ce-4947-85b8-6ab6fc2012d5', now(), 'migration 20261210000000'),
+  ('identity', 'registry', 'urn:uuid:<uuid>, the alias a merged identity leaves on its survivor', 'e0bc965c-1ab8-4c0f-9c7b-8f4f546c0c5e', now(), 'migration 20261210000000'),
+  ('uii', 'declarant', 'opaque text, as the declaration carries it', '45c19c89-c3b1-40ef-81c8-85f16302c4dd', now(), 'migration 20261210000000');
 
 -- The era read (section 2.7): 2 when a binding row for asset_id has bound_at at or before
 -- first_observed, else 1. Its inputs are an asset_id and a time, never an id.
