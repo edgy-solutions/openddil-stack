@@ -91,7 +91,7 @@ def _backfill_module():
 
 def test_migration_sorts_after_lk2_and_is_in_atlas_sum():
     assert MIGRATION.name > LK2_MIGRATION.name
-    assert max(p.name for p in MIGRATIONS.glob("*.sql")) == MIGRATION.name
+    # Later migrations may follow (the one-way migrations sort after this one).
     sum_lines = (MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 

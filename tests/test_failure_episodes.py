@@ -136,12 +136,23 @@ LABEL_KEY_COMPAT = {
         "CREATE TABLE label_policy", "CREATE TABLE label_registry"],
 }
 
+# The one-way egress increment (ADR-0061 section 5) widens the ledger's outcome CHECK and adds two tables. These two
+# files are a named exception, pinned below to exactly what they may add.
+ONE_WAY = {
+    "20261209000000_egress_handed_off.sql": [
+        "CREATE TABLE egress_oneway_records", "ALTER TABLE egress_delivered_events"],
+    "20261209000100_egress_manifests.sql": ["CREATE TABLE egress_manifests"],
+}
+
+# Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **ONE_WAY}
+
 
 def _real_texts():
     return [
         p.read_text(encoding="utf-8")
         for p in sorted(MIG_DIR.glob("*.sql"))
-        if p.name.split("_")[0] > FLOOR and p.name not in LABEL_KEY_COMPAT
+        if p.name.split("_")[0] > FLOOR and p.name not in EXCEPTIONS
     ]
 
 
@@ -151,8 +162,8 @@ def test_real_tree_has_no_violations():
     assert slice_violations(texts) == []
 
 
-def test_label_key_compat_exception_is_exactly_its_own_changes():
-    for name, allowed in LABEL_KEY_COMPAT.items():
+def test_each_exception_is_exactly_its_own_changes():
+    for name, allowed in EXCEPTIONS.items():
         assert name.split("_")[0] > FLOOR, name
         assert sorted(slice_violations([(MIG_DIR / name).read_text(encoding="utf-8")])) == sorted(allowed), name
 
