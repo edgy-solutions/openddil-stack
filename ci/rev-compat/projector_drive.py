@@ -426,7 +426,7 @@ async def run() -> None:
     async def episode_row() -> dict[str, Any]:
         return {
             "episode_id": "ci-compat-ep-1", "detected_at": NOW, "asset_id": A1,
-            "component": "ci-compat", "fault_code": "ci-compat", "cleared_at": None,
+            "component": "ci-compat", "fault_code": "ci-compat", "cleared_at": NOW,
             "cleared_by": "", "resolution": "", "sources": [], "baseline_id": "",
             "mod_compliance": [], "originator_nation": "ATL",
             "releasable_to": ["ATL", "BDR"], "label_key": None, "label": None,

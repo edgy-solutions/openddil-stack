@@ -44,6 +44,8 @@ jobs:
       CI_OUT: ${{ github.workspace }}/ci-out
       COMPAT: ${{ github.workspace }}/next/ci/rev-compat
       GATEWAY: ${{ github.workspace }}/gateway
+      BUNDLE_PROTO: ${{ github.workspace }}/bundle-proto
+      BUNDLE_BASELINES: ${{ github.workspace }}/bundle-baselines
       ELECTRIC_URL: http://127.0.0.1:3000
     steps:
       - name: Check out the base ref
@@ -143,11 +145,14 @@ jobs:
           echo "::error::Electric did not report active within 90 s"
           exit 1
 
-      - name: Copy the gateway out of the bundle image
+      - name: Copy the gateway and the contracts out of the bundle image
         run: |
           set -euo pipefail
           cid="$(docker create "$BUNDLE_IMAGE" /unused)"
           docker cp "${cid}:/bundle/demo/gateway" "$GATEWAY"
+          # The chart mounts these two into cm-service (bundleInit: proto, baselines).
+          docker cp "${cid}:/bundle/contracts/gen/python" "$BUNDLE_PROTO"
+          docker cp "${cid}:/bundle/contracts/baselines" "$BUNDLE_BASELINES"
           docker rm "$cid" >/dev/null
           test -f "$GATEWAY/pep.py"
           echo "gateway files: $(ls "$GATEWAY" | wc -l)"

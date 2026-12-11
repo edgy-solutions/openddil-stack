@@ -7,7 +7,10 @@
 # store) inside the same image. Passes when no response is a 5xx and the
 # container log has no schema-error line.
 #
-# Env: CM_SERVICE_IMAGE (full reference), CM_STORE_DSN, CI_OUT (default ci-out)
+# Env: CM_SERVICE_IMAGE (full reference), CM_STORE_DSN, CI_OUT (default ci-out),
+#      BUNDLE_PROTO and BUNDLE_BASELINES (the bundle's contracts/gen/python and
+#      contracts/baselines, mounted as the chart mounts them: /proto, /baselines,
+#      PYTHONPATH=/proto:/app/src)
 # Arg: phase name (base | next)
 set -uo pipefail
 
@@ -19,16 +22,16 @@ mkdir -p "$out"
 log="$out/cm-service-${phase}.log"
 fail=0
 
-: "${CM_SERVICE_IMAGE:?}" "${CM_STORE_DSN:?}"
+: "${CM_SERVICE_IMAGE:?}" "${CM_STORE_DSN:?}" "${BUNDLE_PROTO:?}" "${BUNDLE_BASELINES:?}"
 
 rev="$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$CM_SERVICE_IMAGE" 2>/dev/null || true)"
 echo "cm-service image revision label: ${rev:-<none>}"
 
 docker rm -f "$name" >/dev/null 2>&1 || true
-baselines="$(mktemp -d)"
 docker run -d --name "$name" --network host \
   -e CM_STORE_DSN -e CM_KAFKA_BROKERS=127.0.0.1:1 \
-  -v "$baselines:/baselines:ro" \
+  -e CM_BASELINES_DIR=/baselines -e PYTHONPATH=/proto:/app/src \
+  -v "$BUNDLE_PROTO:/proto:ro" -v "$BUNDLE_BASELINES:/baselines:ro" \
   "$CM_SERVICE_IMAGE" >/dev/null || { echo "FAIL cm-service start"; exit 1; }
 
 ready=0
@@ -53,6 +56,7 @@ done
 
 # The three store reads, run with the image's own code and interpreter.
 docker run --rm --network host -e CM_STORE_DSN -e ASSET="$asset" \
+  -e PYTHONPATH=/proto:/app/src -v "$BUNDLE_PROTO:/proto:ro" \
   --entrypoint python "$CM_SERVICE_IMAGE" - <<'PY' || fail=1
 import asyncio, os
 from as_maintained import store_read as sr
@@ -76,7 +80,6 @@ PY
 
 docker logs "$name" >"$log" 2>&1 || true
 docker rm -f "$name" >/dev/null 2>&1 || true
-rm -rf "$baselines"
 
 pattern='UndefinedColumn|UndefinedTable|does not exist|ProgrammingError|Traceback'
 n="$(grep -cE "$pattern" "$log" || true)"
