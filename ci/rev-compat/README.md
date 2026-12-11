@@ -68,9 +68,9 @@ the same PR that moves the deployment's pins. Images under the repository
 owner's registry are written without the owner; the workflow adds it. The
 workflow reads `images.env` and the scripts from the next ref.
 
-`REDPANDA_IMAGE` and `CONNECT_IMAGE` are pinned by tag until their digests are
-filled in (marked TODO in `images.env`); the pull step prints each one's
-RepoDigest.
+`REDPANDA_IMAGE` and `CONNECT_IMAGE` are pinned by digest (redpanda v26.1.7,
+connect 4.91.0); the pull step prints each one's RepoDigest, which is where a
+new pin comes from when the chart's versions move.
 
 If a pull is denied, the package needs to grant this repository read access.
 `workflow_dispatch` takes `base_ref` (default `main`) and `next_ref` (default

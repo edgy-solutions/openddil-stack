@@ -100,7 +100,7 @@ jobs:
           done
           rm -f "$CI_OUT/pull-error.txt"
           [ "$denied" = 0 ] || exit 1
-          # Copy these into images.env to pin the two stream images by digest.
+          # A new pin for the two stream images in images.env comes from these lines.
           for var in REDPANDA_IMAGE CONNECT_IMAGE; do
             echo "${var} RepoDigest: $(docker inspect --format '{{join .RepoDigests " "}}' "${!var}")"
           done
