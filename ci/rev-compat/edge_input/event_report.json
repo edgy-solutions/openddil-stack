@@ -1,0 +1,1 @@
+{"pdu_type": "event_report", "entity_id_urn": "ci-edge-@PHASE@-asset", "event_type": 1, "variable_datums": {"1": "component", "2": "fault"}, "ingest_timestamp": "@NOW@", "provenance": {"edge_id": "ci-edge", "region_id": "ci-region"}}

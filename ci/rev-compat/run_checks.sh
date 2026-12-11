@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs checks 2, 3 and 4 for one phase and records each result.
+# Runs checks 2 to 5 for one phase and records each result.
 #
 # Arg: phase (base | next). Every check runs even when an earlier one fails.
 # Appends "check<TAB>phase<TAB>result" to $CI_OUT/results.tsv and exits 1 if any
@@ -7,7 +7,8 @@
 #
 # Env (set by the workflow): CI_OUT, COMPAT (this directory), GATEWAY (the
 # gateway directory copied out of the bundle image), POSTGRES_DSN,
-# PROJECTOR_IMAGE, CM_SERVICE_IMAGE, PEP_BASE_IMAGE, ELECTRIC_URL.
+# PROJECTOR_IMAGE, CM_SERVICE_IMAGE, PEP_BASE_IMAGE, ELECTRIC_URL. The
+# edge-mappers check also needs the three containers edge_up.sh starts.
 # Nothing here prints POSTGRES_DSN; it is passed to containers by name only.
 set -uo pipefail
 
@@ -54,5 +55,10 @@ docker run --rm --network host \
   "$PEP_BASE_IMAGE" python /compat/pep_shapes.py "$phase" \
   2>&1 | tee "$CI_OUT/pep-shapes-$phase.log"
 record pep-shapes "${PIPESTATUS[0]}"
+
+echo "== edge-mappers ($phase)"
+CI_OUT="$CI_OUT" COMPAT="$COMPAT" python3 "$COMPAT/edge_check.py" "$phase" \
+  2>&1 | tee "$CI_OUT/edge-mappers-$phase.log"
+record edge-mappers "${PIPESTATUS[0]}"
 
 exit "$overall"
