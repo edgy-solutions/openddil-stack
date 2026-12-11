@@ -54,16 +54,19 @@ for route in /healthz/live /metrics; do
   esac
 done
 
-# The three store reads, run with the image's own code and interpreter.
-docker run --rm --network host -e CM_STORE_DSN -e ASSET="$asset" \
+# The three store reads, run with the image's own code and interpreter. The
+# script arrives on stdin (-i); the last line proves it ran.
+reads="$out/cm-store-reads-${phase}.txt"
+docker run --rm -i --network host -e CM_STORE_DSN -e ASSET="$asset" \
   -e PYTHONPATH=/proto:/app/src -v "$BUNDLE_PROTO:/proto:ro" \
-  --entrypoint python "$CM_SERVICE_IMAGE" - <<'PY' || fail=1
+  --entrypoint python "$CM_SERVICE_IMAGE" - <<'PY' >"$reads" 2>&1 || fail=1
 import asyncio, os
 from as_maintained import store_read as sr
 
 dsn = os.environ["CM_STORE_DSN"]
 asset = os.environ["ASSET"]
 failed = 0
+ran = 0
 for name in ("read_manual_discrepancies", "read_maintained_history", "read_declared_baseline"):
     fn = getattr(sr, name, None)
     if fn is None:
@@ -72,11 +75,17 @@ for name in ("read_manual_discrepancies", "read_maintained_history", "read_decla
     try:
         asyncio.run(asyncio.wait_for(fn(dsn, asset), 20))
         print(f"OK store read {name}")
+        ran += 1
     except BaseException as exc:
         failed = 1
         print(f"FAIL store read {name} {type(exc).__name__}")
+print(f"store reads ran {ran}")
 raise SystemExit(failed)
 PY
+grep -E '^(OK|FAIL|SKIP) store read|^store reads ran' "$reads" || true
+if ! grep -qE '^store reads ran [1-9]' "$reads"; then
+  echo "FAIL store reads did not run (see ${reads})"; fail=1
+fi
 
 docker logs "$name" >"$log" 2>&1 || true
 docker rm -f "$name" >/dev/null 2>&1 || true
