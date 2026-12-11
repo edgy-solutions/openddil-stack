@@ -317,7 +317,7 @@ async def run() -> None:
 
     async def labelled_append():
         w = Write(table="tactical_events", mode="append", key_columns=["id"],
-                  row={"id": "ci-compat-ev-2", "edge_id": EDGE["edge_id"],
+                  row={"id": f"ci-compat-ev-2-{PHASE}", "edge_id": EDGE["edge_id"],
                        "region_id": EDGE["region_id"], "source": "ci-compat",
                        "type": "ci-compat", "subject": A1, "severity": "info",
                        "time": NOW, "data": {}},
@@ -325,7 +325,7 @@ async def run() -> None:
         out = await pool.execute(w)
         if out != "inserted":
             raise AssertionError(f"labelled append outcome {out}")
-        WRITTEN.append(("tactical_events", "id", "ci-compat-ev-2"))
+        WRITTEN.append(("tactical_events", "id", f"ci-compat-ev-2-{PHASE}"))
         return True
     await step("execute:tactical_events:labels_from_record", labelled_append())
 
