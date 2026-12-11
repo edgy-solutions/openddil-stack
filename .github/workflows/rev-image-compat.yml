@@ -1,0 +1,204 @@
+name: Rev image compat
+
+# Runs the images the deployment runs today against the schema the next rev
+# migrates to. A roll applies migrations first and the old pods keep running
+# until they are replaced, and a rollback runs the old images on the new schema.
+#
+#   base phase: apply the base ref's migrations, run the checks. All must pass;
+#               this is the control, and a failure here is not the new schema.
+#   next phase: apply the next ref's migrations on top (incremental, as a roll
+#               does), run the same checks again. A failure here is the finding.
+#
+# Image references live in ci/rev-compat/images.env (read from the next ref).
+# See ci/rev-compat/README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: Ref whose migrations are applied first (the deployed schema)
+        default: main
+      next_ref:
+        description: Ref whose migrations are applied on top (empty means the ref this run is on)
+        default: ""
+  pull_request:
+    branches: [main]
+    paths:
+      - schema/migrations/**
+      - ci/rev-compat/**
+      - .github/workflows/rev-image-compat.yml
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: rev-image-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CI_OUT: ${{ github.workspace }}/ci-out
+      COMPAT: ${{ github.workspace }}/next/ci/rev-compat
+      GATEWAY: ${{ github.workspace }}/gateway
+      ELECTRIC_URL: http://127.0.0.1:3000
+    steps:
+      - name: Check out the base ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_ref || github.event.pull_request.base.sha || 'main' }}
+          path: base
+
+      - name: Check out the next ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.next_ref || github.event.pull_request.head.sha || github.ref }}
+          path: next
+
+      - name: Resolve image references
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$CI_OUT"
+          owner="${OWNER,,}"
+          while IFS='=' read -r key value; do
+            case "$key" in ''|'#'*) continue ;; esac
+            # References without a registry host are this owner's packages.
+            case "$value" in
+              openddil/*) value="ghcr.io/${owner}/${value}" ;;
+            esac
+            echo "${key}=${value}" >>"$GITHUB_ENV"
+          done <next/ci/rev-compat/images.env
+
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Pull images
+        run: |
+          set -u
+          denied=0
+          for var in PROJECTOR_IMAGE CM_SERVICE_IMAGE BUNDLE_IMAGE PEP_BASE_IMAGE POSTGRES_IMAGE ELECTRIC_IMAGE ATLAS_IMAGE; do
+            ref="${!var}"
+            if ! docker pull --quiet "$ref" >/dev/null 2>"$CI_OUT/pull-error.txt"; then
+              denied=1
+              if grep -qiE 'denied|unauthorized|forbidden' "$CI_OUT/pull-error.txt"; then
+                echo "::error::Pull of ${var} (${ref}) was denied. The package needs to grant this repository read access (package settings, Manage Actions access)."
+              else
+                echo "::error::Pull of ${var} (${ref}) failed: $(head -n 1 "$CI_OUT/pull-error.txt")"
+              fi
+            fi
+          done
+          rm -f "$CI_OUT/pull-error.txt"
+          [ "$denied" = 0 ]
+
+      - name: Start Postgres
+        run: |
+          set -euo pipefail
+          pw="ci-compat-$(date +%s)"
+          echo "::add-mask::${pw}"
+          docker run -d --name ci-pg --network host \
+            -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=postgres \
+            "$POSTGRES_IMAGE" postgres \
+            -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10 >/dev/null
+          echo "POSTGRES_DSN=postgres://postgres:${pw}@127.0.0.1:5432/postgres?sslmode=disable" >>"$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if docker exec ci-pg pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; then
+              # The image restarts the server once after its init scripts.
+              sleep 3
+              docker exec ci-pg pg_isready -U postgres -h 127.0.0.1 >/dev/null && exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Postgres did not become ready"
+          exit 1
+
+      - name: Apply the base migrations
+        run: |
+          set -euo pipefail
+          docker run --rm --network host \
+            -v "${GITHUB_WORKSPACE}/base/schema/migrations:/migrations:ro" \
+            "$ATLAS_IMAGE" migrate apply --tx-mode none \
+            --dir file:///migrations --url "$POSTGRES_DSN"
+
+      - name: Start Electric
+        run: |
+          set -euo pipefail
+          docker run -d --name ci-electric --network host \
+            -e DATABASE_URL="$POSTGRES_DSN" -e ELECTRIC_INSECURE=true \
+            "$ELECTRIC_IMAGE" >/dev/null
+          for _ in $(seq 1 90); do
+            if curl -fsS "${ELECTRIC_URL}/v1/health" 2>/dev/null | grep -q active; then
+              echo "Electric is active"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Electric did not report active within 90 s"
+          exit 1
+
+      - name: Copy the gateway out of the bundle image
+        run: |
+          set -euo pipefail
+          cid="$(docker create "$BUNDLE_IMAGE" /unused)"
+          docker cp "${cid}:/bundle/demo/gateway" "$GATEWAY"
+          docker rm "$cid" >/dev/null
+          test -f "$GATEWAY/pep.py"
+          echo "gateway files: $(ls "$GATEWAY" | wc -l)"
+
+      - name: "Phase base: checks (control)"
+        run: bash "$COMPAT/run_checks.sh" base
+
+      - name: Apply the next migrations on top
+        run: |
+          set -euo pipefail
+          docker run --rm --network host \
+            -v "${GITHUB_WORKSPACE}/next/schema/migrations:/migrations:ro" \
+            "$ATLAS_IMAGE" migrate apply --tx-mode none \
+            --dir file:///migrations --url "$POSTGRES_DSN"
+          echo "Applied versions:"
+          docker exec ci-pg psql -U postgres -Atc \
+            "SELECT version FROM atlas_schema_revisions.atlas_schema_revisions ORDER BY version" \
+            | tee "$CI_OUT/applied-versions.txt"
+
+      - name: "Phase next: checks (finding)"
+        run: bash "$COMPAT/run_checks.sh" next
+
+      - name: Electric log tail
+        if: always()
+        run: |
+          docker logs ci-electric 2>&1 | tail -n 200 \
+            | sed -E 's#postgres(ql)?://[^ ]*#<dsn>#g' >"$CI_OUT/electric-tail.log" || true
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Rev image compat"
+            echo
+            echo "| Check | Phase | Result |"
+            echo "| --- | --- | --- |"
+            if [ -f "$CI_OUT/results.tsv" ]; then
+              while IFS=$'\t' read -r check phase result; do
+                echo "| ${check} | ${phase} | ${result} |"
+              done <"$CI_OUT/results.tsv"
+            else
+              echo "| (no check ran) | - | - |"
+            fi
+            echo
+            echo "A base-phase failure is the control failing, not the new schema."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rev-image-compat-${{ github.run_id }}
+          path: ci-out/
+          if-no-files-found: warn
