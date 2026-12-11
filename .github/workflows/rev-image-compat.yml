@@ -22,7 +22,7 @@ on:
         description: Ref whose migrations are applied on top (empty means the ref this run is on)
         default: ""
   pull_request:
-    branches: [main]
+    branches: [main, ci/rev-image-compat]
     paths:
       - schema/migrations/**
       - ci/rev-compat/**
@@ -47,6 +47,7 @@ jobs:
       BUNDLE_PROTO: ${{ github.workspace }}/bundle-proto
       BUNDLE_BASELINES: ${{ github.workspace }}/bundle-baselines
       ELECTRIC_URL: http://127.0.0.1:3000
+      EDGE_DIR: ${{ github.workspace }}/edge-stack
     steps:
       - name: Check out the base ref
         uses: actions/checkout@v4
@@ -86,7 +87,7 @@ jobs:
         run: |
           set -u
           denied=0
-          for var in PROJECTOR_IMAGE CM_SERVICE_IMAGE BUNDLE_IMAGE PEP_BASE_IMAGE POSTGRES_IMAGE ELECTRIC_IMAGE ATLAS_IMAGE; do
+          for var in PROJECTOR_IMAGE CM_SERVICE_IMAGE BUNDLE_IMAGE PEP_BASE_IMAGE POSTGRES_IMAGE ELECTRIC_IMAGE ATLAS_IMAGE REDPANDA_IMAGE CONNECT_IMAGE; do
             ref="${!var}"
             if ! docker pull --quiet "$ref" >/dev/null 2>"$CI_OUT/pull-error.txt"; then
               denied=1
@@ -98,7 +99,11 @@ jobs:
             fi
           done
           rm -f "$CI_OUT/pull-error.txt"
-          [ "$denied" = 0 ]
+          [ "$denied" = 0 ] || exit 1
+          # Copy these into images.env to pin the two stream images by digest.
+          for var in REDPANDA_IMAGE CONNECT_IMAGE; do
+            echo "${var} RepoDigest: $(docker inspect --format '{{join .RepoDigests " "}}' "${!var}")"
+          done
 
       - name: Start Postgres
         run: |
@@ -157,6 +162,27 @@ jobs:
           test -f "$GATEWAY/pep.py"
           echo "gateway files: $(ls "$GATEWAY" | wc -l)"
 
+      - name: Copy the stream pipeline files out of the bundle image
+        run: |
+          set -euo pipefail
+          # The chart's bundleInit for the mapper (openddil-demo edge.yaml):
+          # base connect.yaml, the dynamic mappings, the proto sources, and the
+          # ontology with the demo ontology copied over it.
+          mkdir -p "$EDGE_DIR"
+          cid="$(docker create "$BUNDLE_IMAGE" /unused)"
+          docker cp "${cid}:/bundle/demo/openddil-base-connect.yaml" "$EDGE_DIR/connect.yaml"
+          docker cp "${cid}:/bundle/demo/dynamic-mappings" "$EDGE_DIR/mappings"
+          docker cp "${cid}:/bundle/contracts/proto" "$EDGE_DIR/proto"
+          docker cp "${cid}:/bundle/contracts/ontology" "$EDGE_DIR/ontology"
+          docker cp "${cid}:/bundle/demo/ontology/." "$EDGE_DIR/ontology"
+          docker rm "$cid" >/dev/null
+          test -f "$EDGE_DIR/connect.yaml"
+          echo "mappings: $(ls "$EDGE_DIR/mappings" | wc -l), proto entries: $(ls "$EDGE_DIR/proto" | wc -l), ontology entries: $(ls "$EDGE_DIR/ontology" | wc -l)"
+
+      - name: Start the stream pipeline (broker, Connect, projector)
+        timeout-minutes: 10
+        run: bash "$COMPAT/edge_up.sh"
+
       - name: "Phase base: checks (control)"
         run: bash "$COMPAT/run_checks.sh" base
 
@@ -174,6 +200,14 @@ jobs:
 
       - name: "Phase next: checks (finding)"
         run: bash "$COMPAT/run_checks.sh" next
+
+      - name: Stream pipeline logs
+        if: always()
+        run: |
+          for c in ci-redpanda ci-connect ci-projector; do
+            docker logs "$c" 2>&1 | tail -n 400 \
+              | sed -E 's#postgres(ql)?://[^ ]*#<dsn>#g' >"$CI_OUT/${c}.log" || true
+          done
 
       - name: Electric log tail
         if: always()
