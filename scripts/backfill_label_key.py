@@ -12,6 +12,21 @@ label_key NULL. This script rewrites them so the trigger stamps them:
 in batches of 5,000 rows by primary key, one commit per batch, the batch count
 logged to stderr.
 
+FAILURE_EPISODES IS AN 18TH TABLE WITH NO TRIGGER. Its key and body are
+compiled by the projector when it writes the row, so a row written while
+label_policy had no row keeps both NULL, and nothing rewrites a closed episode
+afterwards: a read filter that admits only listed keys would hide it from every
+viewer. This script stamps those rows directly, after the 17, with the store's
+own functions (the two the trigger calls) and the trigger's registry insert:
+
+    UPDATE failure_episodes
+       SET label_key = label_key_of(originator_nation, releasable_to),
+           label     = label_body_of(originator_nation, releasable_to)
+     WHERE label_key IS NULL AND originator_nation IS NOT NULL
+
+A row whose nation does not compile gets no key and stays NULL, as in the 17;
+--count afterwards shows how many. No other column is touched.
+
 TWO INVOCATIONS, NEVER ONE
     python scripts/backfill_label_key.py --count --helm-dir ../openddil-helm -n NS --pod POD
         reads only. Prints, per table, the rows the backfill would rewrite:
@@ -78,6 +93,13 @@ TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("asset_fielding", ("serial",)),
 )
 
+# Tables that carry the pair and the two label columns but no trigger: the
+# writer compiles the key. The backfill stamps them directly (direct_batch_sql).
+DIRECT_TABLES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("failure_episodes", ("episode_id", "detected_at")),
+)
+ALL_TABLES = TABLES + DIRECT_TABLES
+
 
 class Refusal(Exception):
     """A refusal. Halts the run; `state` names what was and was not done."""
@@ -113,7 +135,7 @@ def count_sql(table: str) -> str:
 
 
 def columns_sql() -> str:
-    names = ", ".join(lit(t) for t, _ in TABLES)
+    names = ", ".join(lit(t) for t, _ in ALL_TABLES)
     return ("SELECT table_name FROM information_schema.columns "
             "WHERE table_schema = 'public' AND column_name = 'label_key' "
             f"AND table_name IN ({names}) ORDER BY 1")
@@ -151,6 +173,45 @@ def batch_sql(table: str, pk: tuple[str, ...], after: list | None,
     )
 
 
+def direct_batch_sql(table: str, pk: tuple[str, ...], after: list | None,
+                     size: int = BATCH_SIZE) -> str:
+    """One batch for a table with no trigger: the same window as batch_sql, but
+    the key and body are assigned here from the functions the trigger calls,
+    and each new key is registered as the trigger registers it. A row whose key
+    comes out NULL is left as it was. Returns the same one row as batch_sql."""
+    if after is not None and len(after) != len(pk):
+        raise ValueError("resume key does not match the primary key")
+    t = ident(table)
+    cols = ", ".join(ident(c) for c in pk)
+    keyset = ""
+    if after is not None:
+        keyset = f" AND ({cols}) > ({', '.join(lit(v) for v in after)})"
+    kcols = ", ".join(f"x.{ident(c)}" for c in pk)
+    bjoin = " AND ".join(f"x.{ident(c)} = b.{ident(c)}" for c in pk)
+    kjoin = " AND ".join(f"x.{ident(c)} = k.{ident(c)}" for c in pk)
+    last = ", ".join(f"b.{ident(c)}" for c in pk)
+    desc = ", ".join(f"b.{ident(c)} DESC" for c in pk)
+    return (
+        f"WITH b AS (SELECT {cols} FROM {t} "
+        f"WHERE label_key IS NULL AND originator_nation IS NOT NULL{keyset} "
+        f"ORDER BY {cols} LIMIT {int(size)}), "
+        f"k AS (SELECT {kcols}, "
+        '"public"."label_key_of"(x.originator_nation, x.releasable_to) AS new_key, '
+        '"public"."label_body_of"(x.originator_nation, x.releasable_to) AS new_label '
+        f"FROM {t} AS x JOIN b ON {bjoin}), "
+        'r AS (INSERT INTO "public"."label_registry" ("label_key", "label") '
+        "SELECT DISTINCT ON (k.new_key) k.new_key, k.new_label FROM k "
+        "WHERE k.new_key IS NOT NULL AND k.new_label IS NOT NULL "
+        'ORDER BY k.new_key ON CONFLICT ("label_key") DO NOTHING), '
+        f"u AS (UPDATE {t} AS x SET label_key = k.new_key, label = k.new_label "
+        f"FROM k WHERE {kjoin} AND x.label_key IS NULL "
+        "AND k.new_key IS NOT NULL AND k.new_label IS NOT NULL "
+        f"RETURNING {kcols}) "
+        "SELECT (SELECT count(*) FROM u), (SELECT count(*) FROM b), "
+        f"(SELECT json_build_array({last}) FROM b ORDER BY {desc} LIMIT 1)"
+    )
+
+
 def parse_batch(out: str, width: int) -> tuple[int, int, list | None]:
     """(rows rewritten, rows in the window, last key or None) from a batch row."""
     line = out.strip("\r\n")
@@ -168,14 +229,15 @@ def parse_batch(out: str, width: int) -> tuple[int, int, list | None]:
 
 
 def plan_batches(runner_rows, table: str, pk: tuple[str, ...], size: int = BATCH_SIZE,
-                 log=lambda s: None) -> tuple[int, int]:
+                 log=lambda s: None, make_sql=None) -> tuple[int, int]:
     """Run batches until a window comes back short. `runner_rows(sql)` returns
     psql's stdout. Returns (batches run, rows rewritten). A keyset, not a
     repeat-until-zero, so rows that stay NULL (a malformed nation) cannot loop."""
+    make_sql = make_sql or batch_sql
     after = None
     batches = rows = 0
     while True:
-        out = runner_rows(batch_sql(table, pk, after, size))
+        out = runner_rows(make_sql(table, pk, after, size))
         done, window, last = parse_batch(out, len(pk))
         if window == 0:
             break
@@ -228,10 +290,11 @@ class Kube:
 
 def check_ready(kube: Kube, need_policy: bool) -> None:
     have = set(kube.psql(columns_sql()).split())
-    missing = [t for t, _ in TABLES if t not in have]
+    missing = [t for t, _ in ALL_TABLES if t not in have]
     if missing:
         raise Refusal("label_key is missing on: " + ", ".join(missing)
-                      + " (the migration 20261121000000 is not applied)")
+                      + " (the migration 20261121000000 is not applied, or"
+                      " 20261113000000 for failure_episodes)")
     if need_policy:
         try:
             n = int(kube.psql(POLICY_SQL).strip())
@@ -245,7 +308,7 @@ def step_count(kube: Kube, out=None) -> int:
     out = out or sys.stdout
     check_ready(kube, need_policy=False)
     total = 0
-    for table, _ in TABLES:
+    for table, _ in ALL_TABLES:
         n = int(kube.psql(count_sql(table)).strip())
         total += n
         out.write(f"{table}\t{n}\n")
@@ -258,15 +321,17 @@ def step_write(kube: Kube, size: int = BATCH_SIZE, out=None, err=None) -> int:
     check_ready(kube, need_policy=True)
     done_tables = []
     total = 0
-    for table, pk in TABLES:
+    direct = {t for t, _ in DIRECT_TABLES}
+    for table, pk in ALL_TABLES:
         try:
             batches, rows = plan_batches(lambda s: kube.psql(s, timeouts=True),
                                          table, pk, size,
-                                         log=lambda s: err.write(s + "\n"))
+                                         log=lambda s: err.write(s + "\n"),
+                                         make_sql=direct_batch_sql if table in direct else None)
         except Refusal as r:
             r.state = {"done_tables": done_tables, "failed_table": table,
                        "rows_rewritten_before_failure": total,
-                       "not_attempted": [t for t, _ in TABLES
+                       "not_attempted": [t for t, _ in ALL_TABLES
                                          if t != table and t not in done_tables]}
             raise
         done_tables.append(table)

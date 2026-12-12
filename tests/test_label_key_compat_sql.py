@@ -188,6 +188,15 @@ def test_backfill_table_list_matches_schema_hcl_primary_keys():
         assert tuple(re.findall(r"column\.(\w+)", m.group(1))) == pk, t
 
 
+def test_backfill_direct_table_is_failure_episodes_with_its_hcl_primary_key():
+    mod = _backfill_module()
+    assert [t for t, _ in mod.DIRECT_TABLES] == ["failure_episodes"]
+    for t, pk in mod.DIRECT_TABLES:
+        m = re.search(r'primary_key \{\s*columns = \[(.*?)\]', _hcl_table(t), re.S)
+        assert m, t
+        assert tuple(re.findall(r"column\.(\w+)", m.group(1))) == pk, t
+
+
 # ---------------------------------------------------------------------------
 # Postgres tests
 # ---------------------------------------------------------------------------
@@ -577,3 +586,107 @@ def test_copy_fires_the_trigger():
     assert got["c1"] != got["c2"]
     assert got["c3"] == NULL_MARK
     assert rows["registry"] == [["2"]]
+
+
+def _episode(episode_id: str, detected_at: str, nation: str, release: list,
+             key: str = "NULL", label: str = "NULL") -> str:
+    return ("INSERT INTO failure_episodes (episode_id, detected_at, asset_id, cleared_at, "
+            "originator_nation, releasable_to, label_key, label, body_sha256) VALUES "
+            "(%s, %s, 'asset-1', %s, %s, %s, %s, %s, 'sha');"
+            % (_lit(episode_id), _lit(detected_at), _lit(detected_at), _lit(nation), _arr(release), key, label))
+
+
+@requires_pg
+def test_failure_episodes_written_with_no_policy_are_keyed_by_the_backfill_as_the_trigger_would():
+    """failure_episodes has no trigger. Rows closed while label_policy had no row
+    hold no key; the script's direct batch statement keys them, in windows of 2
+    resumed on the two-column primary key, with the key and body the trigger
+    gives an inventory row of the same nation and release list."""
+    mod = _backfill_module()
+    pk = ("episode_id", "detected_at")
+    day1, day2 = "2026-11-01T00:00:00+00:00", "2026-11-02T00:00:00+00:00"
+    held = ("\"public\".\"lk1_key\"(%s, 'ATL', ARRAY['BDR']::text[])" % _lit(POLICY_1),
+            "\"public\".\"lk1_label\"(%s, 'ATL', ARRAY['BDR']::text[])" % _lit(POLICY_1))
+    episodes = [
+        # Already keyed by its writer: not in any window, not rewritten.
+        _episode("ep-0", day1, "ATL", ["BDR"], held[0], held[1]),
+        _episode("ep-a", day1, "ATL", []),
+        _episode("ep-b", day1, "ATL", ["BDR"]),
+        # Same episode_id as the row before: the resume must compare both columns.
+        _episode("ep-b", day2, "ATL", ["CRD", "BDR", "CRD"]),
+        # A nation that does not compile: stays without a key.
+        _episode("ep-c", day1, "atl", ["BDR"]),
+        _episode("ep-d", day1, "ATL", ["BDR"]),
+    ]
+    resume = [None, ["ep-b", day1], ["ep-c", day1], ["ep-d", day1]]
+    batches = []
+    for w, after in enumerate(resume):
+        batches.append("\\echo BATCH:%d" % w)
+        batches.append(mod.direct_batch_sql("failure_episodes", pk, after, 2) + ";")
+    row = ("SELECT %s, episode_id || '@' || to_char(detected_at, 'DD'), coalesce(label_key, '{n}'), "
+           "coalesce(label::text, '{n}'), updated_at = now() FROM failure_episodes ORDER BY 2;"
+           ).format(n=NULL_MARK)
+    script = "\n".join([
+        "\\set ON_ERROR_STOP 1", "BEGIN;", "SET LOCAL TimeZone = 'UTC';", FRESH_GUARD, _chain(True), "",
+        "\n".join(episodes),
+        _tag("unkeyed_before", "(SELECT count(*) FROM failure_episodes WHERE label_key IS NULL)"
+                               " ||| (SELECT count(*) FROM label_registry)"),
+        # With no policy row every key comes out NULL: nothing is rewritten.
+        "\\echo BATCH:9",
+        mod.direct_batch_sql("failure_episodes", pk, None, 50) + ";",
+        _policy(),
+        "\n".join(batches),
+        row % _lit("ep"),
+        _tag("registry", "(SELECT count(*) FROM label_registry)"),
+        _ins("i_empty", "ATL", []), _ins("i_bdr", "ATL", ["BDR"]), _ins("i_two", "ATL", ["BDR", "CRD"]),
+        "SELECT 'inv', id, label_key, label::text FROM inventory_items ORDER BY id;",
+        _tag("registry_after_trigger", "(SELECT count(*) FROM label_registry)"),
+        _tag("count_sql", "(%s)" % mod.count_sql("failure_episodes")),
+        "ROLLBACK;", "",
+    ])
+    proc = _run_psql(script)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got: dict[str, list[list[str]]] = {}
+    batch_out: dict[int, str] = {}
+    lines = proc.stdout.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("BATCH:"):
+            batch_out[int(lines[i][6:])] = lines[i + 1]
+            i += 2
+            continue
+        if lines[i]:
+            p = lines[i].split("\t")
+            got.setdefault(p[0], []).append(p[1:])
+        i += 1
+
+    assert got["unkeyed_before"] == [["5", "0"]]
+    assert mod.parse_batch(batch_out[9], 2)[:2] == (0, 5)
+
+    parsed = [mod.parse_batch(batch_out[w], 2) for w in range(4)]
+    assert [(d, win) for d, win, _ in parsed] == [(2, 2), (1, 2), (1, 1), (0, 0)]
+    # The last key the statement returns is the literal the next window resumes on.
+    assert [last for _, _, last in parsed] == [resume[1], resume[2], resume[3], None]
+
+    ep = {r[0]: r[1:] for r in got["ep"]}
+    assert set(ep) == {"ep-0@01", "ep-a@01", "ep-b@01", "ep-b@02", "ep-c@01", "ep-d@01"}
+    keyed = set(ep) - {"ep-c@01"}
+    for name in keyed:
+        assert re.fullmatch(r"lk1:[0-9a-f]{64}", ep[name][0]), name
+        assert ep[name][1] != NULL_MARK, name
+    assert ep["ep-c@01"][:2] == [NULL_MARK, NULL_MARK]
+    # updated_at is the transaction's time on every row: the default at insert,
+    # and the backfill does not assign it.
+    assert all(v[2] == "t" for v in ep.values())
+
+    inv = {r[0]: r[1:] for r in got["inv"]}
+    assert ep["ep-a@01"][:2] == inv["i_empty"]
+    assert ep["ep-b@01"][:2] == inv["i_bdr"]
+    assert ep["ep-d@01"][:2] == inv["i_bdr"]
+    assert ep["ep-0@01"][:2] == inv["i_bdr"]
+    assert ep["ep-b@02"][:2] == inv["i_two"]
+    # One registry row per distinct key, and the trigger adds none for the same keys.
+    assert got["registry"] == [["3"]]
+    assert got["registry_after_trigger"] == [["3"]]
+    # What is left for --count: the one row that cannot be keyed.
+    assert got["count_sql"] == [["1"]]
