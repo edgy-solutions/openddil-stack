@@ -142,8 +142,13 @@ LABEL_BODY_VERIFY = {
     "20261202000000_label_body_verify.sql": ["CREATE TABLE label_refusal"],
 }
 
+# Named exception, proposed in the same form (stack #11): the held-policy migration adds the held-policy table and nothing else the fence reports.
+LABEL_POLICY_HELD = {
+    "20261203000000_label_policy_held.sql": ["CREATE TABLE label_policy_held"],
+}
+
 # Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
-EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY}
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY, **LABEL_POLICY_HELD}
 
 
 def _real_texts():
