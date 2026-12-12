@@ -91,7 +91,7 @@ def _backfill_module():
 
 def test_migration_sorts_after_lk2_and_is_in_atlas_sum():
     assert MIGRATION.name > LK2_MIGRATION.name
-    assert max(p.name for p in MIGRATIONS.glob("*.sql")) == MIGRATION.name
+    # Later migrations may follow (20261202000000 replaces the trigger function).
     sum_lines = (MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 
@@ -322,8 +322,10 @@ def test_chain_applies_on_empty_database_and_creates_the_catalog_objects():
         assert rows["table:" + t] == [["1", "1", "1", "1"]], t
     assert rows["triggers_total"] == [["17"]]
     assert rows["registry_cols"] == [["label_key:text:NO,label:jsonb:NO,first_seen:timestamp with time zone:NO"]]
-    assert rows["policy_cols"] == [[
-        "singleton:boolean:NO,policy_id:text:NO,declared_by:text:NO,declared_at:timestamp with time zone:NO"]]
+    # This migration's four columns come first; later migrations may add more
+    # (20261202000000 adds declaration jsonb NULL).
+    assert rows["policy_cols"][0][0].startswith(
+        "singleton:boolean:NO,policy_id:text:NO,declared_by:text:NO,declared_at:timestamp with time zone:NO")
 
 
 @requires_pg

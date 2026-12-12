@@ -2472,6 +2472,24 @@ table "asset_declaration" {
   index "idx_asset_declaration_label_key" {
     columns = [column.label_key]
   }
+
+  # The declared dimensions other than nation, and the policy the door checked
+  # them against (migration 20261202000000, DRAFT-DESIGN-first-dimension-slice
+  # section 2.2). An absent key means nothing declared, never []. Nothing writes
+  # either column yet.
+  column "dims" {
+    type = jsonb
+    null = true
+  }
+
+  column "declared_under" {
+    type = text
+    null = true
+  }
+
+  check "asset_declaration_dims_check" {
+    expr = "dims IS NULL OR (jsonb_typeof(dims) = 'object' AND NOT (dims ? 'nation'))"
+  }
 }
 
 table "asset_correlation" {
@@ -2907,6 +2925,19 @@ table "label_policy" {
   check "label_policy_policy_id_check" {
     expr = "policy_id ~ '^[a-z0-9][a-z0-9:._-]{0,62}$'"
   }
+
+  # The tier's copy of its policy's declaration, in the shape label_compile
+  # takes (migration 20261202000000). NULL keeps the nation-only behaviour.
+  # Additive: not the multi-row table of DRAFT-DESIGN-first-dimension-slice
+  # section 1.4.
+  column "declaration" {
+    type = jsonb
+    null = true
+  }
+
+  check "label_policy_declaration_check" {
+    expr = "declaration IS NULL OR declaration ->> 'policy_id' = policy_id"
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -2934,5 +2965,52 @@ table "label_registry" {
 
   primary_key {
     columns = [column.label_key]
+  }
+}
+
+# -----------------------------------------------------------------------------
+# label_refusal -- the count of rows kept unlabelled, per table, reason and
+# dimension (DRAFT-DESIGN-first-dimension-slice section 3.5, migration
+# 20261202000000). A counter, not a log: no record ids, no label values.
+# -----------------------------------------------------------------------------
+table "label_refusal" {
+  schema = schema.public
+
+  column "table_name" {
+    type = text
+    null = false
+  }
+
+  column "reason" {
+    type = text
+    null = false
+  }
+
+  column "dimension" {
+    type    = text
+    null    = false
+    default = ""
+  }
+
+  column "n" {
+    type    = bigint
+    null    = false
+    default = 0
+  }
+
+  column "first_at" {
+    type    = timestamptz
+    null    = false
+    default = sql("now()")
+  }
+
+  column "last_at" {
+    type    = timestamptz
+    null    = false
+    default = sql("now()")
+  }
+
+  primary_key {
+    columns = [column.table_name, column.reason, column.dimension]
   }
 }

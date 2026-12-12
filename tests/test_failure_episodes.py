@@ -136,12 +136,21 @@ LABEL_KEY_COMPAT = {
         "CREATE TABLE label_policy", "CREATE TABLE label_registry"],
 }
 
+# Named exception, proposed in the same form (stack #10): the label-body verify migration adds the refusal
+# table and nothing else the fence reports.
+LABEL_BODY_VERIFY = {
+    "20261202000000_label_body_verify.sql": ["CREATE TABLE label_refusal"],
+}
+
+# Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY}
+
 
 def _real_texts():
     return [
         p.read_text(encoding="utf-8")
         for p in sorted(MIG_DIR.glob("*.sql"))
-        if p.name.split("_")[0] > FLOOR and p.name not in LABEL_KEY_COMPAT
+        if p.name.split("_")[0] > FLOOR and p.name not in EXCEPTIONS
     ]
 
 
@@ -151,8 +160,8 @@ def test_real_tree_has_no_violations():
     assert slice_violations(texts) == []
 
 
-def test_label_key_compat_exception_is_exactly_its_own_changes():
-    for name, allowed in LABEL_KEY_COMPAT.items():
+def test_each_exception_is_exactly_its_own_changes():
+    for name, allowed in EXCEPTIONS.items():
         assert name.split("_")[0] > FLOOR, name
         assert sorted(slice_violations([(MIG_DIR / name).read_text(encoding="utf-8")])) == sorted(allowed), name
 
