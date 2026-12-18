@@ -819,3 +819,79 @@ def test_pg_activation_restamps_every_declaration_and_correlation_in_the_same_tr
     assert rows["nb"] == [[NB, NB]]
     assert rows["under"] == [["0", "0", "1", "1"]]
     assert rows["keys"] == [["t", "t"]]
+
+
+# ---------------------------------------------------------------------------
+# The activate step also restamps asset_registry (migration 20261214000000)
+# ---------------------------------------------------------------------------
+
+def test_the_registry_restamp_follows_the_declaration_restamp_in_the_activation_transaction():
+    ps = base_ps()
+    s = dl.Store([], [])
+    sql = dl.write_sql(dl.make_plan(ps, s), s)
+    decl = "UPDATE asset_declaration SET updated_at = updated_at RETURNING 1"
+    reg = "UPDATE asset_registry SET asset_id = asset_id RETURNING 1"
+    assert sql.count(reg) == 1
+    assert sql.index("SET active = true") < sql.index(decl) < sql.index(reg) < sql.index("\nCOMMIT;")
+
+
+def test_no_activation_means_no_registry_restamp():
+    ps = base_ps()
+    s = store_of(ps)
+    plan = dl.make_plan(ps, s)
+    assert plan.idle
+    assert "asset_registry" not in dl.write_sql(plan, s)
+
+
+def test_the_registry_count_is_printed_as_a_second_line_and_nothing_of_a_label(tmp_path, capsys):
+    ps = base_ps()
+    c = Cluster(dl.Store([], []), after=store_of(ps))
+    d, _ = _digest_of_run(tmp_path, c, capsys)
+    real = c.__call__
+
+    def run(argv, **kw):
+        if argv[0] != "bash" and argv[-1].startswith("BEGIN;"):
+            real(argv, **kw)
+            return _cp("2\nrestamped\t2\nrestamped_registry\t7\n")
+        return real(argv, **kw)
+    assert dl.main(_args(tmp_path, "--write", "--expect", d), run=run) == 0
+    out = capsys.readouterr().out
+    assert "restamped\t2\tdeclaration rows\nrestamped\t7\tasset_registry rows\n" in out
+    for v in VOCAB_VALUES + ("lk1:", "lk2:", "refused:", "data_rights_holder"):
+        assert v not in out, v
+
+
+def test_the_registry_count_says_so_when_psql_did_not_return_it(tmp_path, capsys):
+    c = Cluster(dl.Store([], []), after=store_of(base_ps()))
+    d, _ = _digest_of_run(tmp_path, c, capsys)
+    assert dl.main(_args(tmp_path, "--write", "--expect", d), run=c) == 0
+    assert "restamped\tnot reported\tasset_registry rows" in capsys.readouterr().out
+
+
+@requires_pg
+def test_pg_activation_restamps_every_registry_row_including_one_with_no_declaration():
+    ps, first = _first_declare()
+    drop_to_nb = ["UPDATE label_policy_held SET active = false WHERE active;",
+                  "UPDATE label_policy_held SET active = true WHERE policy_id = %s;" % lbv._lit(NB)]
+    decl = ("INSERT INTO asset_declaration (asset_id, unit, originator_nation, releasable_to, declared_by, "
+            "declared_at, source, edge_id, owning_tier, dims) VALUES ('1010', 'u', 'ATL', '{}', 'example', now(), "
+            "'declare', 'e1', 'edge', NULL);")
+    # Registry rows stored with the stamp off, so they carry no label until the
+    # activation restamps them: one with a declaration, one without.
+    regs = ["ALTER TABLE asset_registry DISABLE TRIGGER trg_label_stamp_registry;",
+            "INSERT INTO asset_registry (asset_id, edge_id, region_id, assignment_source) "
+            "VALUES ('1010', 'e1', 'R1', 'static'), ('nodecl', 'e1', 'R1', 'static');",
+            "ALTER TABLE asset_registry ENABLE TRIGGER trg_label_stamp_registry;"]
+    shown = ("SELECT 'reg', asset_id, coalesce(label_key, '<none>'), coalesce(label_declared_under, '<none>') "
+             "FROM asset_registry ORDER BY asset_id;")
+    prep = [first] + drop_to_nb + [decl] + regs
+    store1 = _parse(lbv._run("\n".join(prep + [_read_tag("r")])), "r")
+    plan = dl.make_plan(ps, store1)
+    assert plan.activate
+    rows = lbv._run("\n".join(prep + [
+        shown, dl.write_inner_sql(plan, store1), "SELECT 'regafter', asset_id, label_key, label_declared_under "
+        "FROM asset_registry ORDER BY asset_id;"]))
+    assert rows["reg"] == [["1010", "<none>", "<none>"], ["nodecl", "<none>", "<none>"]]
+    after = {r[0]: r[1:] for r in rows["regafter"]}
+    assert after["nodecl"][0] == "refused:no_label_record"
+    assert after["1010"][0] == "refused:dimension_missing" and after["1010"][1] == ACT

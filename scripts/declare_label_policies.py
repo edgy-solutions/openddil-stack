@@ -14,8 +14,9 @@ label_policy gets the nation-only id when it has no row and is never changed
 after. The newest row of the index's active id ends as the only active row.
 An activation also restamps every asset_declaration row in the same transaction
 (a no-op UPDATE; the store's trigger relabels it under the new active policy and
-the correlations follow) and prints restamped<TAB>N<TAB>declaration rows. No
-label body or dimension value is printed.
+the correlations follow), then every asset_registry row (migration 20261214000000:
+a row with no declaration is restamped too), and prints restamped<TAB>N<TAB>declaration
+rows and restamped<TAB>M<TAB>asset_registry rows. No label body or dimension value is printed.
 Policies the store holds that the index does not name are left alone.
 
 TWO INVOCATIONS, NEVER ONE
@@ -87,6 +88,7 @@ EXIT_OK, EXIT_REFUSED, EXIT_GUARD = bf.EXIT_OK, bf.EXIT_REFUSED, bf.EXIT_GUARD
 PolicyFileError, load_policy_set = lpf.PolicyFileError, lpf.load_policy_set
 
 RESTAMP_GUC = "declare_label_policies.restamped"
+RESTAMP_REGISTRY_GUC = "declare_label_policies.restamped_registry"
 COPY_REASON = "copied from label_policy.declaration by migration 20261203000000"
 HIERARCHICAL = "hierarchical"
 _AT_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z")
@@ -347,7 +349,13 @@ def write_inner_sql(plan: Plan, store: Store) -> str:
                 # its AFTER trigger). The count is kept in a session setting so
                 # write_sql can print it after COMMIT, whatever the psql version.
                 "WITH u AS (UPDATE asset_declaration SET updated_at = updated_at RETURNING 1) "
-                "SELECT set_config('" + RESTAMP_GUC + "', count(*)::text, false) FROM u;"]
+                "SELECT set_config('" + RESTAMP_GUC + "', count(*)::text, false) FROM u;",
+                # Then every registry row (migration 20261214000000), after the
+                # declarations: the follow trigger reaches only rows whose
+                # declaration's label changed, and a row with no declaration
+                # must be restamped too.
+                "WITH u AS (UPDATE asset_registry SET asset_id = asset_id RETURNING 1) "
+                "SELECT set_config('" + RESTAMP_REGISTRY_GUC + "', count(*)::text, false) FROM u;"]
     return "\n".join(out)
 
 
@@ -359,6 +367,8 @@ def write_sql(plan: Plan, store: Store) -> str:
            + write_inner_sql(plan, store) + "\nCOMMIT;")
     if plan.activate:
         sql += ("\nSELECT 'restamped' || chr(9) || coalesce(current_setting('" + RESTAMP_GUC
+                + "', true), 'unknown');"
+                "\nSELECT 'restamped_registry' || chr(9) || coalesce(current_setting('" + RESTAMP_REGISTRY_GUC
                 + "', true), 'unknown');")
     return sql
 
@@ -399,6 +409,8 @@ def step(kube: Kube, ps, write: bool, expect: "str | None", out=None, err=None) 
     if plan.activate:
         m = re.search(r"^restamped\t(\d+)$", wrote, re.M)
         out.write("restamped\t" + (m.group(1) if m else "not reported") + "\tdeclaration rows\n")
+        m = re.search(r"^restamped_registry\t(\d+)$", wrote, re.M)
+        out.write("restamped\t" + (m.group(1) if m else "not reported") + "\tasset_registry rows\n")
     after = read_store(kube)
     again = make_plan(ps, after)
     if again.refusals or any(a[0] not in ("unchanged", "label_policy_unchanged") for a in again.actions) \
