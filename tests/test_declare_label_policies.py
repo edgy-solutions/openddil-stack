@@ -744,7 +744,7 @@ def test_pg_the_active_flag_moves_from_another_row_in_one_step():
 
 
 # ---------------------------------------------------------------------------
-# The activate step restamps declarations (migration 20261204000000)
+# The activate step restamps declarations (migration 20261213000000)
 # ---------------------------------------------------------------------------
 
 def test_the_restamp_is_in_the_activation_transaction_after_the_active_flag_moves():

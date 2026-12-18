@@ -1,6 +1,6 @@
 """
 asset_declaration and asset_correlation carry the asset's full label:
-schema/migrations/20261204000000_declaration_correlation_label.sql, whose design
+schema/migrations/20261213000000_declaration_correlation_label.sql, whose design
 is DESIGN-declarations-and-correlations-label. It needs 20261203000000
 (label_policy_held).
 
@@ -23,7 +23,7 @@ lbv = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lbv)
 requires_pg = lbv.requires_pg
 
-MIGRATION = lbv.MIGRATIONS / "20261204000000_declaration_correlation_label.sql"
+MIGRATION = lbv.MIGRATIONS / "20261213000000_declaration_correlation_label.sql"
 HELD = lbv.MIGRATIONS / "20261203000000_label_policy_held.sql"
 A = lbv.POLICY_2                                  # two dimensions
 B = "urn:oid:1.3.6.1.4.1.32473.3"                 # nation only

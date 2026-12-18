@@ -334,7 +334,7 @@ def test_chain_applies_on_empty_database_and_creates_the_catalog_objects():
     assert rows["policy_rows"] == [["0"]]
     assert rows["registry_rows"] == [["0"]]
     for t in TABLES:
-        # 20261204000000 replaces trg_label_key_stamp on these two tables.
+        # 20261213000000 replaces trg_label_key_stamp on these two tables.
         stamp = "0" if t in ("asset_declaration", "asset_correlation") else "1"
         assert rows["table:" + t] == [["1", "1", "1", stamp]], t
     assert rows["triggers_total"] == [["15"]]

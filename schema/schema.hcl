@@ -2474,7 +2474,7 @@ table "asset_declaration" {
   }
 
   # The policy that was active when the row was stamped (migration
-  # 20261204000000); NULL when none was. Set by label_stamp_declaration() and
+  # 20261213000000); NULL when none was. Set by label_stamp_declaration() and
   # label_stamp_correlation(), which replace trg_label_key_stamp on this table.
   column "label_declared_under" {
     type = text
@@ -2854,7 +2854,7 @@ table "asset_correlation" {
   }
 
   # The policy that was active when the row was stamped (migration
-  # 20261204000000); NULL when none was. Set by label_stamp_declaration() and
+  # 20261213000000); NULL when none was. Set by label_stamp_declaration() and
   # label_stamp_correlation(), which replace trg_label_key_stamp on this table.
   column "label_declared_under" {
     type = text

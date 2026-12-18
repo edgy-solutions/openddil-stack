@@ -342,7 +342,7 @@ def write_inner_sql(plan: Plan, store: Store) -> str:
                 "DO $act$ BEGIN IF (SELECT count(*) FROM label_policy_held WHERE active) <> 1 THEN "
                 "RAISE EXCEPTION 'activation did not leave exactly one active row'; END IF; END $act$;",
                 # Restamp every stored declaration under the policy just made
-                # active, in this transaction (migration 20261204000000: the
+                # active, in this transaction (migration 20261213000000: the
                 # trigger reads the active row, and correlations follow through
                 # its AFTER trigger). The count is kept in a session setting so
                 # write_sql can print it after COMMIT, whatever the psql version.
