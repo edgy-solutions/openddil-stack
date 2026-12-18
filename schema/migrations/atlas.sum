@@ -1,4 +1,4 @@
-h1:u+likGEbdZ4RhK44kZEOmPz3sUa5oQPFSHB2reSqZwk=
+h1:gAPEkLz8Ac97fnRdbD06rqUknyJgGB/a3Kob62ugO2I=
 20260514040446_phase4a_pipeline_tables.sql h1:xGr2G36CM3DuKCB6+75KdwqjuLN/vkHsF3gAClJsV/Q=
 20260514110726_phase4a_cm_manual_discrepancies.sql h1:mHyFISzalKwI/FPYu8L7/UIMSpytue/ryycPRaYPy9M=
 20260514150847_phase4c5_edge_buffer_status.sql h1:a81UFmgUgHpbfYXlRBueSCdWSNQCKzsurmMuFZwpjv0=
@@ -41,5 +41,6 @@ h1:u+likGEbdZ4RhK44kZEOmPz3sUa5oQPFSHB2reSqZwk=
 20261202000000_label_body_verify.sql h1:203pe7OUWvO6A5i5qVM8ozieQ70sUDFFXU2q5mdhfMM=
 20261203000000_label_policy_held.sql h1:WBa1N6jRn88W2DKGvO63JDOsWc9CLb08Zmp0KtB79L8=
 20261204000000_asset_declaration_history.sql h1:zrxBDIdB5zTZsNBG/ZaAPAU/gYY1leXrt9TM1g+JwXI=
-20261205000000_site_declaration.sql h1:sqOfwbJ8tDd81a7BpoSyzdzUi1hEffT3zkloMdgufCU=
-20261212000000_failure_episodes_label_stamp.sql h1:6bo7dlIBvMz1J6cd8dmI6jm7537Fl8k1V4CvjwEmDTE=
+20261204000000_declaration_correlation_label.sql h1:i2kViC17O5oezlt57+SLic+E+b+pEbRKU4aT12kk9KU=
+20261205000000_site_declaration.sql h1:2cNerFmy4mhpJDOUW+rJdcPjEvDHGN0L6MWXyRewl80=
+20261212000000_failure_episodes_label_stamp.sql h1:fOJ08Pvx8vOhF7Co8YV+t8Dt/BDt8k1Te41Xg2kezDs=
