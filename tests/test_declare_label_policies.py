@@ -388,7 +388,9 @@ def test_the_write_sql_is_one_transaction_with_a_lock_and_a_recheck():
     s = dl.Store([], [])
     plan = dl.make_plan(ps, s)
     sql = dl.write_sql(plan, s)
-    assert sql.startswith("BEGIN;") and sql.rstrip().endswith("COMMIT;")
+    assert sql.startswith("BEGIN;") and "\nCOMMIT;" in sql
+    # the count is read after COMMIT, from a session setting; nothing else follows
+    assert sql.rstrip().split("\nCOMMIT;")[1].lstrip().startswith("SELECT 'restamped'")
     assert sql.count("BEGIN;") == 1 and sql.count("COMMIT;") == 1
     assert "SET LOCAL lock_timeout" in sql and "SET LOCAL statement_timeout" in sql
     assert "LOCK TABLE label_policy, label_policy_held IN SHARE ROW EXCLUSIVE MODE;" in sql
@@ -739,3 +741,81 @@ def test_pg_the_active_flag_moves_from_another_row_in_one_step():
         "UPDATE label_policy_held SET active = true WHERE policy_id = %s;" % lbv._lit(NB),
         dl.write_inner_sql(plan, store1), _read_tag("r")]))
     assert dl.make_plan(ps, _parse(rows, "r")).idle
+
+
+# ---------------------------------------------------------------------------
+# The activate step restamps declarations (migration 20261204000000)
+# ---------------------------------------------------------------------------
+
+def test_the_restamp_is_in_the_activation_transaction_after_the_active_flag_moves():
+    ps = base_ps()
+    s = dl.Store([], [])
+    sql = dl.write_sql(dl.make_plan(ps, s), s)
+    restamp = "UPDATE asset_declaration SET updated_at = updated_at RETURNING 1"
+    assert sql.count(restamp) == 1
+    assert sql.index("SET active = true") < sql.index("DO $act$") < sql.index(restamp) < sql.index("\nCOMMIT;")
+    assert "asset_correlation" not in sql        # correlations follow through the store's trigger
+
+
+def test_no_activation_means_no_restamp():
+    ps = base_ps()
+    s = store_of(ps)
+    plan = dl.make_plan(ps, s)
+    assert plan.idle
+    sql = dl.write_sql(plan, s)
+    assert "asset_declaration" not in sql and "restamped" not in sql
+
+
+def test_the_activate_step_prints_the_count_and_nothing_of_a_label(tmp_path, capsys):
+    ps = base_ps()
+    c = Cluster(dl.Store([], []), after=store_of(ps))
+    d, _ = _digest_of_run(tmp_path, c, capsys)
+    real = c.__call__
+
+    def run(argv, **kw):
+        if argv[0] != "bash" and argv[-1].startswith("BEGIN;"):
+            real(argv, **kw)
+            return _cp("2\nrestamped\t2\n")
+        return real(argv, **kw)
+    assert dl.main(_args(tmp_path, "--write", "--expect", d), run=run) == 0
+    out = capsys.readouterr().out
+    assert "restamped\t2\tdeclaration rows" in out
+    for v in VOCAB_VALUES + ("lk1:", "lk2:", "refused:", "data_rights_holder"):
+        assert v not in out, v
+
+
+def test_the_count_says_so_when_psql_did_not_return_it(tmp_path, capsys):
+    c = Cluster(dl.Store([], []), after=store_of(base_ps()))
+    d, _ = _digest_of_run(tmp_path, c, capsys)
+    assert dl.main(_args(tmp_path, "--write", "--expect", d), run=c) == 0
+    assert "restamped\tnot reported\tdeclaration rows" in capsys.readouterr().out
+
+
+@requires_pg
+def test_pg_activation_restamps_every_declaration_and_correlation_in_the_same_transaction():
+    ps, first = _first_declare()
+    drop_to_nb = ["UPDATE label_policy_held SET active = false WHERE active;",
+                  "UPDATE label_policy_held SET active = true WHERE policy_id = %s;" % lbv._lit(NB)]
+    decl = ("INSERT INTO asset_declaration (asset_id, unit, originator_nation, releasable_to, declared_by, "
+            "declared_at, source, edge_id, owning_tier, dims) VALUES ('1010', 'u', 'ATL', '{}', 'example', now(), "
+            "'declare', 'e1', 'edge', NULL);")
+    corr = ("INSERT INTO asset_correlation (serial, asset_id, edge_id, originator_nation, releasable_to, declared_by, "
+            "declared_at, source) VALUES ('s1', '1010', 'e1', 'ATL', '{}', 'example', now(), 'declare');")
+    under = ("SELECT 'under', (SELECT count(*) FROM asset_declaration WHERE label_declared_under = %s), "
+             "(SELECT count(*) FROM asset_correlation WHERE label_declared_under = %s), "
+             "(SELECT count(*) FROM asset_declaration WHERE label_declared_under = %s), "
+             "(SELECT count(*) FROM asset_correlation WHERE label_declared_under = %s);"
+             % tuple(lbv._lit(x) for x in (NB, NB, ACT, ACT)))
+    prep = [first] + drop_to_nb + [decl, corr]
+    store1 = _parse(lbv._run("\n".join(prep + [_read_tag("r")])), "r")
+    plan = dl.make_plan(ps, store1)
+    assert plan.activate
+    rows = lbv._run("\n".join(prep + [
+        # stamped under the nation-only policy before the activation
+        "SELECT 'nb', (SELECT label_declared_under FROM asset_declaration), (SELECT label_declared_under FROM asset_correlation);",
+        dl.write_inner_sql(plan, store1), under,
+        "SELECT 'keys', (SELECT label_key = 'refused:dimension_missing' FROM asset_declaration), "
+        "(SELECT label_key = 'refused:dimension_missing' FROM asset_correlation);"]))
+    assert rows["nb"] == [[NB, NB]]
+    assert rows["under"] == [["0", "0", "1", "1"]]
+    assert rows["keys"] == [["t", "t"]]
