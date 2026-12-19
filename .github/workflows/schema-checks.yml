@@ -44,6 +44,7 @@ on:
     branches: [ "main" ]
     paths:
       - "schema/**"
+      - "scripts/**"
       - "tests/**"
       - "tests-atlas/**"
       - ".github/workflows/schema-checks.yml"
@@ -51,6 +52,7 @@ on:
     branches: [ "main" ]
     paths:
       - "schema/**"
+      - "scripts/**"
       - "tests/**"
       - "tests-atlas/**"
       - ".github/workflows/schema-checks.yml"

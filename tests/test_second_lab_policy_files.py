@@ -1,7 +1,10 @@
 """The second lab's three review policy files, byte copies, read by the stack's own reader.
 
-They carry `widen_roles`, which the labels library accepted from contracts #74. The
-copies sit in tests/policies/second-lab/ and are pinned by sha256.
+The holder-scoped file is the one the second lab adopted on 19 December. It carries
+`widen_roles` and `holder_widen_roles`; the labels library accepted `widen_roles` from
+contracts #74 and accepts `holder_widen_roles` from contracts ee5bd3b. A vendored
+library older than ee5bd3b fails this file. The copies sit in tests/policies/second-lab/
+and are pinned by sha256.
 """
 from __future__ import annotations
 
@@ -63,3 +66,12 @@ def test_an_unknown_dimension_member_is_still_refused(tmp_path):
     p.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(lpf.PolicyFileError, match="member_unknown"):
         lpf.load_policy_file(p)
+
+
+def test_the_adopted_file_carries_both_role_sets():
+    pol, _ = lpf.load_policy_file(LAB / HOLDER_SCOPED)
+    assert pol.policy_id == "urn:oid:2.25.202596141409218652962742680103443204499"
+    assert dict(pol.widen_roles).get("data_rights_holder") == ("rights-steward",)
+    assert not dict(pol.widen_roles).get("nation")
+    assert dict(pol.holder_widen_roles).get("data_rights_holder") == ("holder-steward",)
+    assert not dict(pol.holder_widen_roles).get("nation")
