@@ -48,8 +48,12 @@ on:
       - "tests/**"
       - "tests-atlas/**"
       - ".github/workflows/schema-checks.yml"
+  # Every pull request, whatever its base: a PR stacked on another branch
+  # runs these checks too. Until 2026-12-20 this listed main only, so a
+  # chain of stacked PRs ran nothing until its first PR targeted main. The
+  # paths cover the policy files (tests/policies/), the vendored labels
+  # library (scripts/vendor/) and the tests, so no hand run is needed.
   pull_request:
-    branches: [ "main" ]
     paths:
       - "schema/**"
       - "scripts/**"
@@ -86,8 +90,8 @@ jobs:
     env:
       OPENDDIL_TEST_PG_DSN: postgresql://ci:ci@localhost:5432/ci
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: Install pytest
@@ -153,7 +157,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ariga/setup-atlas@v0
       - name: atlas migrate validate
         run: |
@@ -189,8 +193,8 @@ jobs:
       # together; ariga/setup-atlas would install a different version.
       ATLAS_IMAGE: arigaio/atlas:0.32.0
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: Install pytest
@@ -227,10 +231,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # Full history, so the base branch is there to diff against.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: Install squawk
