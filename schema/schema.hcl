@@ -1086,6 +1086,84 @@ table "link_status" {
     default = sql("now()")
   }
 
+  # The link view (design: links as an interface). The columns above stay as
+  # they are for today's consumers; link_state keeps its legacy meaning.
+  # The tier that receives the heartbeat and decided this row.
+  column "parent_id" {
+    type = text
+    null = true
+  }
+
+  # Which path, when a delivery has more than one.
+  column "bearer" {
+    type    = text
+    null    = false
+    default = "default"
+  }
+
+  # Whose view this is: the parent that hears the heartbeat, or the child.
+  column "vantage" {
+    type    = text
+    null    = false
+    default = "parent"
+  }
+
+  # The decided state. NULL on a row from an older receiver.
+  column "state" {
+    type = text
+    null = true
+  }
+
+  # Why, when the state is not up or idle.
+  column "reason" {
+    type = text
+    null = true
+  }
+
+  # The receiver's wall clock at the last arrival; never the sender's clock.
+  column "last_heard_at" {
+    type = timestamptz
+    null = true
+  }
+
+  # The relay's lag at the child, in records; -1 unknown.
+  column "backlog" {
+    type    = bigint
+    null    = false
+    default = -1
+  }
+
+  # Heartbeats lost over the window; NULL = unknown, never 0 by default.
+  column "loss_ratio" {
+    type = double_precision
+    null = true
+  }
+
+  # Bytes carried upward per second, measured; NULL until measured.
+  column "throughput_bps" {
+    type = double_precision
+    null = true
+  }
+
+  # When the view was computed.
+  column "decided_at" {
+    type = timestamptz
+    null = true
+  }
+
+  # Conditions an adapter has imposed, each with its source.
+  column "imposed" {
+    type    = jsonb
+    null    = false
+    default = "[]"
+  }
+
+  # The thresholds the decision used.
+  column "thresholds" {
+    type = jsonb
+    null = true
+  }
+
   primary_key {
     columns = [column.id]
   }
@@ -1096,6 +1174,18 @@ table "link_status" {
 
   check "link_status_traffic_check" {
     expr = "traffic IN ('active', 'idle', 'unspecified')"
+  }
+
+  check "link_status_vantage_check" {
+    expr = "vantage IN ('parent', 'child')"
+  }
+
+  check "link_status_state_check" {
+    expr = "state IN ('unknown', 'up', 'idle', 'degraded', 'down')"
+  }
+
+  check "link_status_reason_check" {
+    expr = "reason IN ('unheard', 'silent', 'lagging', 'lossy', 'warm-up', 'restoring')"
   }
 }
 
