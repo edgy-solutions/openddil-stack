@@ -4,8 +4,8 @@ AST scan of the shipped code, src/asset_registry_service (tests excluded): the c
 
 Producer call sites: `.send(`, `.send_and_wait(`, `.produce(`. The one transport that receives the topic as a
 parameter, `_HqProducerService.send` in registry_app.py, is the sink the caller feeds; it is skipped by name, so its
-caller carries the topic. That caller (`hq_producer.send(output_topic, ...)` in make_edge_app) reads a function
-parameter, so it carries `# produces: <manifest entry>`; the second half of this file holds that annotation to the
+caller carries the topic. Its callers (`hq_producer.send(output_topic, ...)` in _handle_observation and the two sends in
+_SyncPublisher) read a function parameter or a field, so each carries `# produces: <manifest entry>`; the second half of this file holds that annotation to the
 real config loader (Config.from_env) and to main.py's wiring.
 """
 from __future__ import annotations
@@ -126,13 +126,18 @@ def test_annotation_equals_the_loaded_config_and_main_wiring(monkeypatch):
     monkeypatch.setenv("PGHOST", "fixture")  # store_dsn_from_env exits without a store; this is not a topic
     sys.path.insert(0, str(PKG))
     from asset_registry_service.config import Config
-    held = Config.from_env().output_topic
+    cfg = Config.from_env()
+    held = {cfg.output_topic, cfg.sync_topic}
 
     templates, _, _ = _scan()
-    assert {pm.expand(t, ENV) for t in templates} == {held}, f"annotation vs Config.output_topic {held!r}"
+    assert {pm.expand(t, ENV) for t in templates} == held, f"annotation vs Config output/sync topics {held!r}"
 
     tree = ast.parse((PKG / "asset_registry_service" / "main.py").read_text(encoding="utf-8"))
     wired = [ast.unparse(k.value) for n in ast.walk(tree) if isinstance(n, ast.Call)
              and getattr(n.func, "id", getattr(n.func, "attr", None)) == "make_edge_app"
              for k in n.keywords if k.arg == "output_topic"]
     assert wired == ["cfg.output_topic"], f"main.py no longer feeds make_edge_app from cfg.output_topic: {wired}"
+    synced = [ast.unparse(k.value) for n in ast.walk(tree) if isinstance(n, ast.Call)
+              and getattr(n.func, "id", getattr(n.func, "attr", None)) == "make_edge_app"
+              for k in n.keywords if k.arg == "sync_topic"]
+    assert synced == ["cfg.sync_topic"], f"main.py no longer feeds make_edge_app from cfg.sync_topic: {synced}"

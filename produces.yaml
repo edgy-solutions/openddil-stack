@@ -6,3 +6,4 @@ workloads:
     image: openddil/asset-registry-service
     topics:
       - "${ASSET_REGISTRY_OUTPUT_TOPIC:-asset-registry-events}"
+      - "${ASSET_REGISTRY_SYNC_TOPIC:-registry-sync}"

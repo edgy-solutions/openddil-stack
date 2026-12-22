@@ -64,6 +64,10 @@ class Config:
     # subscribe to this to keep their in-memory caches current.
     output_topic: str
 
+    # Compacted topic the registry is published to for the edges to apply
+    # (ADR-0032 part c). Empty string turns the publishing off.
+    sync_topic: str
+
     # Compose-fallback DSN for the HQ instance, or None when the standard
     # PG* environment is the source (asyncpg reads it itself).
     postgres_dsn: str | None
@@ -110,6 +114,10 @@ class Config:
             output_topic=os.getenv(
                 "ASSET_REGISTRY_OUTPUT_TOPIC",
                 "asset-registry-events",
+            ),
+            sync_topic=os.getenv(
+                "ASSET_REGISTRY_SYNC_TOPIC",
+                "registry-sync",
             ),
             postgres_dsn=store_dsn_from_env(),
             edge_assignment_config=os.getenv(

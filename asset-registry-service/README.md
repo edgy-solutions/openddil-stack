@@ -52,6 +52,23 @@ the warfighter's assignment disagrees with reality, the row's
 `divergent` flag is set and the operator sees it surfaced in the
 Maintainer view (Phase 4 of ADR-0028).
 
+## The registry-sync topic
+
+For the edges to hold the registry locally (ADR-0032 part c), each row is
+also published to the compacted topic `registry-sync` (`ASSET_REGISTRY_SYNC_TOPIC`;
+an empty value turns this off), right after the `asset-registry-events` send and
+on the same change-or-republish rule, through its own gate. The key is the
+`asset_id`; the value is v1 JSON with exactly `v`, `asset_id`, `edge_id`,
+`region_id`, `assignment_source`, `assigned_at` (RFC 3339, UTC), `assigned_by`,
+`observed_edge_id`, `divergent`, `platform_variant` and `rev`. It carries no
+label or releasability: an edge stamps its rows from its own declarations. `rev`
+is the publisher's epoch milliseconds, made strictly increasing per asset in
+memory (`max(now_ms, last_rev + 1)`), so an edge can refuse a record older than
+the one it applied (`asset_registry.sync_rev`). A failed send is logged and
+retried on the next observation; it never affects the other send or the upsert.
+`publish_tombstone(asset_id)` sends the key with a null value; nothing calls it,
+as there is no delete path yet.
+
 ## Topology
 
 Multi-broker Faust composition (same shape as
@@ -103,6 +120,7 @@ canonical list.
 | `ASSET_REGISTRY_KAFKA_BROKERS` | no | `redpanda-hq:19092` | HQ brokers for publishing registry events |
 | `ASSET_REGISTRY_INPUT_TOPIC` | no | `telemetry-latest-state` | Per-edge topic to consume |
 | `ASSET_REGISTRY_OUTPUT_TOPIC` | no | `asset-registry-events` | HQ topic for changelog |
+| `ASSET_REGISTRY_SYNC_TOPIC` | no | `registry-sync` | compacted HQ topic the registry is published to for the edges; empty turns it off |
 | `ASSET_REGISTRY_REPUBLISH_SECONDS` | no | `300` | Per-asset re-publish interval for unchanged registry events; `0` publishes every observation; negative or non-numeric fails at startup |
 | `EDGE_ASSIGNMENT_CONFIG` | no | `/etc/openddil/edge-assignment/edge-assignment.yaml` | Same path projector uses |
 | `ASSET_REGISTRY_APP_ID` | no | `asset-registry-service` | Faust App ID prefix |
