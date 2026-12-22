@@ -334,8 +334,10 @@ def test_chain_applies_on_empty_database_and_creates_the_catalog_objects():
     assert rows["policy_rows"] == [["0"]]
     assert rows["registry_rows"] == [["0"]]
     for t in TABLES:
-        assert rows["table:" + t] == [["1", "1", "1", "1"]], t
-    assert rows["triggers_total"] == [["17"]]
+        # 20261213000000 replaces trg_label_key_stamp on these two tables.
+        stamp = "0" if t in ("asset_declaration", "asset_correlation") else "1"
+        assert rows["table:" + t] == [["1", "1", "1", stamp]], t
+    assert rows["triggers_total"] == [["15"]]
     assert rows["registry_cols"] == [["label_key:text:NO,label:jsonb:NO,first_seen:timestamp with time zone:NO"]]
     # This migration's four columns come first; later migrations may add more
     # (20261202000000 adds declaration jsonb NULL).

@@ -33,6 +33,15 @@ TARGET_FILE = next(MIGRATIONS.glob(TARGET + "_*.sql"))
 TABLES = re.findall(r'^ALTER TABLE "public"\."(\w+)"', TARGET_FILE.read_text(encoding="utf-8"), re.M)
 NEW_TABLES = ("label_policy", "label_registry")
 NEW_FUNCTIONS = ("label_key_of", "label_body_of", "label_key_stamp")
+# What a later file replaces on purpose: removed object -> (the file that replaces it, what it puts in
+# its place). The later apply must remove exactly these (for the files present) and nothing else, and
+# each replacement must be there afterwards.
+REPLACED_LATER = {
+    "trg asset_declaration.trg_label_key_stamp": (
+        "20261213000000_declaration_correlation_label.sql", "trg asset_declaration.trg_label_stamp_declaration"),
+    "trg asset_correlation.trg_label_key_stamp": (
+        "20261213000000_declaration_correlation_label.sql", "trg asset_correlation.trg_label_stamp_correlation"),
+}
 APPLY_TIMEOUT = 240
 
 FINGERPRINT = """
@@ -215,7 +224,11 @@ def test_a_failed_apply_leaves_nothing_and_the_retry_completes(fresh_db, held):
     if later:
         _, _, rc4, out4, _, rev4, now4 = runs[3]
         assert rc4 == 0, "applying the %d later files failed:\n%s" % (len(later), out4[-1500:])
-        assert not after - now4, "the later files removed %s" % sorted(after - now4)[:12]
+        replaced = {k: v for k, v in REPLACED_LATER.items() if v[0] in later}
+        assert after - now4 == set(replaced), "the later files removed %s; expected only %s" % (
+            sorted(after - now4)[:12], sorted(replaced))
+        for gone, (_, instead) in replaced.items():
+            assert instead in now4, "%s was removed but %s is not there" % (gone, instead)
         assert rev4 == rev, "the later files changed %s's revision row: %s" % (TARGET, json.dumps(rev4))
         after = now4
     _, _, rc5, out5, _, _, now5 = runs[-1]

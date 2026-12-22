@@ -12,6 +12,10 @@ the same id with vocabulary values added, a new row under the same id (earlier
 rows stay, and the file's declared_at must be later than the newest row's).
 label_policy gets the nation-only id when it has no row and is never changed
 after. The newest row of the index's active id ends as the only active row.
+An activation also restamps every asset_declaration row in the same transaction
+(a no-op UPDATE; the store's trigger relabels it under the new active policy and
+the correlations follow) and prints restamped<TAB>N<TAB>declaration rows. No
+label body or dimension value is printed.
 Policies the store holds that the index does not name are left alone.
 
 TWO INVOCATIONS, NEVER ONE
@@ -82,6 +86,7 @@ lit, run_guard = bf.lit, bf.run_guard
 EXIT_OK, EXIT_REFUSED, EXIT_GUARD = bf.EXIT_OK, bf.EXIT_REFUSED, bf.EXIT_GUARD
 PolicyFileError, load_policy_set = lpf.PolicyFileError, lpf.load_policy_set
 
+RESTAMP_GUC = "declare_label_policies.restamped"
 COPY_REASON = "copied from label_policy.declaration by migration 20261203000000"
 HIERARCHICAL = "hierarchical"
 _AT_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z")
@@ -335,7 +340,14 @@ def write_inner_sql(plan: Plan, store: Store) -> str:
                 f"UPDATE label_policy_held SET active = true WHERE policy_id = {lit(pid)} "
                 f"AND declared_at = {lit(at)}::timestamptz;",
                 "DO $act$ BEGIN IF (SELECT count(*) FROM label_policy_held WHERE active) <> 1 THEN "
-                "RAISE EXCEPTION 'activation did not leave exactly one active row'; END IF; END $act$;"]
+                "RAISE EXCEPTION 'activation did not leave exactly one active row'; END IF; END $act$;",
+                # Restamp every stored declaration under the policy just made
+                # active, in this transaction (migration 20261213000000: the
+                # trigger reads the active row, and correlations follow through
+                # its AFTER trigger). The count is kept in a session setting so
+                # write_sql can print it after COMMIT, whatever the psql version.
+                "WITH u AS (UPDATE asset_declaration SET updated_at = updated_at RETURNING 1) "
+                "SELECT set_config('" + RESTAMP_GUC + "', count(*)::text, false) FROM u;"]
     return "\n".join(out)
 
 
@@ -343,8 +355,12 @@ def write_sql(plan: Plan, store: Store) -> str:
     """One statement string for one psql -c (ON_ERROR_STOP is set by Kube): a
     multi-statement simple query stops at its first error, the open transaction
     is never committed and the session ends."""
-    return ("BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '120s';\n"
-            + write_inner_sql(plan, store) + "\nCOMMIT;")
+    sql = ("BEGIN; SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '120s';\n"
+           + write_inner_sql(plan, store) + "\nCOMMIT;")
+    if plan.activate:
+        sql += ("\nSELECT 'restamped' || chr(9) || coalesce(current_setting('" + RESTAMP_GUC
+                + "', true), 'unknown');")
+    return sql
 
 
 # --------------------------------------------------------------------------
@@ -379,7 +395,10 @@ def step(kube: Kube, ps, write: bool, expect: "str | None", out=None, err=None) 
         return EXIT_REFUSED
     if plan.idle:
         return EXIT_OK
-    kube.psql(write_sql(plan, store))
+    wrote = kube.psql(write_sql(plan, store))
+    if plan.activate:
+        m = re.search(r"^restamped\t(\d+)$", wrote, re.M)
+        out.write("restamped\t" + (m.group(1) if m else "not reported") + "\tdeclaration rows\n")
     after = read_store(kube)
     again = make_plan(ps, after)
     if again.refusals or any(a[0] not in ("unchanged", "label_policy_unchanged") for a in again.actions) \

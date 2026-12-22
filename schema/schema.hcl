@@ -2473,6 +2473,14 @@ table "asset_declaration" {
     columns = [column.label_key]
   }
 
+  # The policy that was active when the row was stamped (migration
+  # 20261213000000); NULL when none was. Set by label_stamp_declaration() and
+  # label_stamp_correlation(), which replace trg_label_key_stamp on this table.
+  column "label_declared_under" {
+    type = text
+    null = true
+  }
+
   # The declared dimensions other than nation, and the policy the door checked
   # them against (migration 20261202000000, DRAFT-DESIGN-first-dimension-slice
   # section 2.2). An absent key means nothing declared, never []. Nothing writes
@@ -2843,6 +2851,14 @@ table "asset_correlation" {
 
   index "idx_asset_correlation_label_key" {
     columns = [column.label_key]
+  }
+
+  # The policy that was active when the row was stamped (migration
+  # 20261213000000); NULL when none was. Set by label_stamp_declaration() and
+  # label_stamp_correlation(), which replace trg_label_key_stamp on this table.
+  column "label_declared_under" {
+    type = text
+    null = true
   }
 }
 
