@@ -62,7 +62,12 @@ jobs:
           push: true
           tags: ${{ steps.tags.outputs.tags }}
 
+      # Scan only an image this run pushed: the scan reads it from the
+      # registry by digest. A pull request from a fork does not push, so it
+      # skips the scan; the condition repeats the build step's push rule.
+      # A failed scan fails the job, after the push.
       - name: Generate SBOM (asset-registry-service)
+        if: ${{ steps.build.outputs.digest != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: anchore/sbom-action@v0.24.4
         with:
           image: ghcr.io/${{ github.repository_owner }}/openddil/asset-registry-service@${{ steps.build.outputs.digest }}
@@ -72,6 +77,7 @@ jobs:
           upload-release-assets: false
 
       - name: Upload SBOM (asset-registry-service)
+        if: ${{ steps.build.outputs.digest != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
         uses: actions/upload-artifact@v4
         with:
           name: sbom-asset-registry-service.cdx.json
