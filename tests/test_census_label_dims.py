@@ -2072,3 +2072,39 @@ def test_l_the_printed_sha256_changes_when_only_policy_ids_changes(tmp_path, pol
         _, _, so, _ = go(d, pol, fake, "--accepted-list", str(lst), capsys=capsys)
         shas.append(re.search(r"summary\taccepted_list\tsha256=([0-9a-f]{64})", so).group(1))
     assert shas[0] != shas[1]
+
+
+# --- the list is read once per run ---------------------------------------------------------
+
+def test_the_list_is_read_once_and_hash_and_sections_come_from_the_same_bytes(tmp_path, pol, capsys, monkeypatch):
+    import hashlib
+    lst = _ids_list(tmp_path, [POL_ID])
+    first = lst.read_bytes()
+    other = _accepted(tmp_path, tables=["parts_availability"], name="other.json").read_bytes()
+    reads = []
+    real = cd.read_list_bytes
+
+    def read_then_change(path):
+        reads.append(str(path))
+        raw = real(path)
+        lst.write_bytes(other)   # the file changes right after the one read
+        return raw
+
+    monkeypatch.setattr(cd, "read_list_bytes", read_then_change)
+    fake = Fake([asset("A1", {"data_rights_holder": []})])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert reads == [str(lst)]
+    assert code == 0 and err == ""
+    sha = hashlib.sha256(first).hexdigest()
+    assert f"summary\taccepted_list\tsha256={sha}\ttables=asset_fielding,asset_logistics_status\t" in so
+    assert result_json(out)["accepted_list"]["tables"] == ["asset_fielding", "asset_logistics_status"]
+
+
+def test_the_loaders_take_parsed_sections_without_reading_the_file(tmp_path, monkeypatch):
+    lst = _box_list(tmp_path)
+    sections = cd.parse_sections(lst.read_bytes())
+    lst.unlink()
+    assert cd.load_accepted_list(sections)[0] == frozenset(LOGISTICS_TABLES)
+    assert cd.load_region_section(sections) == frozenset()
+    assert cd.load_policy_ids(sections) == frozenset({POL_ID})
+    assert cd.load_sidecar_rule(sections)["name"] == BOX["name"]

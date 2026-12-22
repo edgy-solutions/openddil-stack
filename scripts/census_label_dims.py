@@ -832,11 +832,19 @@ def _section_tables(body, bad: Refusal) -> list:
 POLICY_ID_RE = re.compile(r"urn:oid:[0-9]+(\.[0-9]+)*")
 
 
-def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, frozenset]:
+def read_list_bytes(path) -> bytes:
+    """The accepted list's bytes. The only read of the file in a run."""
     try:
-        raw = pathlib.Path(path).read_bytes()
+        return pathlib.Path(path).read_bytes()
+    except OSError:
+        raise Refusal("accepted_list_unreadable: the accepted list is missing or not JSON")
+
+
+def parse_sections(raw: bytes) -> tuple[frozenset, frozenset, str, dict | None, frozenset]:
+    """Every section of the list and the sha256, all from the same bytes."""
+    try:
         doc = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
+    except ValueError:
         raise Refusal("accepted_list_unreadable: the accepted list is missing or not JSON")
     bad = Refusal("accepted_list_malformed: expected only "
                   '{"accepted_nation_only": {"signed_by", "signed_at", "tables"}, '
@@ -872,7 +880,12 @@ def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, f
     return frozenset(tables), frozenset(region), hashlib.sha256(raw).hexdigest(), rule, frozenset(ids)
 
 
-def load_accepted_list(path: str) -> tuple[frozenset, str]:
+def _load_sections(src) -> tuple[frozenset, frozenset, str, dict | None, frozenset]:
+    """`src` is the parsed result of parse_sections (no read) or a path (one read)."""
+    return src if isinstance(src, tuple) else parse_sections(read_list_bytes(src))
+
+
+def load_accepted_list(path) -> tuple[frozenset, str]:
     """(tables, file sha256) of the project owner's signed list (C-1). The signer
     is checked and never returned, printed or written. The optional region
     and sidecar rule sections are checked too, so a bad one refuses the whole list."""
@@ -880,19 +893,19 @@ def load_accepted_list(path: str) -> tuple[frozenset, str]:
     return tables, sha
 
 
-def load_region_section(path: str) -> frozenset:
+def load_region_section(path) -> frozenset:
     """The region section's tables, empty when the file has none. Every check of
     load_accepted_list runs first. The signer is never returned."""
     return _load_sections(path)[1]
 
 
-def load_policy_ids(path: str) -> frozenset:
+def load_policy_ids(path) -> frozenset:
     """The policy ids the list was signed under. Every check of load_accepted_list
     runs first. The signer is never returned."""
     return _load_sections(path)[4]
 
 
-def load_sidecar_rule(path: str) -> dict | None:
+def load_sidecar_rule(path) -> dict | None:
     """The signed sidecar rule (name, nation, the four bounds, edges), None when
     the list has no such section. Every check of load_accepted_list runs first.
     The signer is never returned."""
@@ -1340,8 +1353,10 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             policy, sha = lpf.load_policy_file(args.policy)
         except lpf.PolicyFileError as exc:
             raise Refusal(f"policy file: {exc}")
-        accepted = load_accepted_list(args.accepted_list) if args.accepted_list else None
-        list_ids = load_policy_ids(args.accepted_list) if args.accepted_list else None
+        # One read of the list per run: the sha256 and every section come from these bytes.
+        sections = parse_sections(read_list_bytes(args.accepted_list)) if args.accepted_list else None
+        accepted = load_accepted_list(sections) if sections else None
+        list_ids = load_policy_ids(sections) if sections else None
         if list_ids is not None and policy.policy_id not in list_ids:
             raise Refusal("accepted_list_policy_mismatch: the policy file's id is not one the "
                           "list was signed under")
@@ -1349,7 +1364,7 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
         if args.context and args.context != ctx:
             raise Refusal(f"--context {args.context} is not the asserted context {ctx}")
         kube = ReadKube(ctx, args.namespace, args.pod, args.db, args.user, run=run)
-        rule = load_sidecar_rule(args.accepted_list) if args.accepted_list else None
+        rule = load_sidecar_rule(sections) if sections else None
         result, code = run_census(kube, policy, sha, args.site_dims_read, accepted=accepted, rule=rule,
                                   policy_ids=list_ids)
         if accepted is not None:
@@ -1359,7 +1374,7 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
         gate = None
         if args.gate:
             # The region check runs first, so the no-body result stays the last gate line.
-            region = run_region_gate(kube, policy, load_region_section(args.accepted_list))
+            region = run_region_gate(kube, policy, load_region_section(sections))
             region_result = GATE_REGION if any(v == "unlabelled" for v in region["tables"].values()) \
                 else GATE_PASS
             sys.stdout.write(f"gate\tregion_result\t{region_result}\n")
