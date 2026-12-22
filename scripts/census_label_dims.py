@@ -176,7 +176,7 @@ VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED,
             NOT_CARRIED_ACCEPTED, COVERED, RULE_ACCEPTED, RULE_NOT_RUNNING)
 RECORDS = frozenset({"entity", "logistics", "spares"})  # site_declaration.records
 # Which tables a site declaration's record types reach. This is the census's own
-# mapping (lane 03, 4 December) and is not yet in a design.
+# mapping (4 December) and is not yet in a design.
 RECORD_TABLES = {"logistics": ("asset_logistics_status", "asset_fielding"),
                  "spares": ("parts_availability",)}
 

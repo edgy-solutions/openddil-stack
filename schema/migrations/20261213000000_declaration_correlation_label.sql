@@ -1,7 +1,7 @@
 -- asset_declaration and asset_correlation carry the asset's full label.
 --
 -- WHAT THIS IS
--- DESIGN-declarations-and-correlations-label (lane 03, 14-17 Dec). A declaration
+-- The declarations-and-correlations label design (14-17 Dec). A declaration
 -- says who holds an asset, where it sits and what it is, so it is exactly as
 -- sensitive as the asset: its label is the label the ingest stamp makes from the
 -- same nation and dims under the same active policy. A correlation row (serial
