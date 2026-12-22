@@ -1271,6 +1271,25 @@ table "region_fleet_summary" {
     null = true
   }
 
+  # The class row's label (migration 20261214000000). NULL in nation mode. In
+  # label mode releasability_class holds label_key, and label_stamp_rollup()
+  # (trg_label_stamp_rollup) verifies the claim or sets refused:<reason>.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  # The policy of the body; NULL in nation mode and on a refused row.
+  column "label_declared_under" {
+    type = text
+    null = true
+  }
+
   column "updated_at" {
     type    = timestamptz
     null    = false
@@ -1307,6 +1326,25 @@ table "region_top_factors" {
 
   column "observed_at" {
     type = timestamptz
+    null = true
+  }
+
+  # The class row's label (migration 20261214000000). NULL in nation mode. In
+  # label mode releasability_class holds label_key, and label_stamp_rollup()
+  # (trg_label_stamp_rollup) verifies the claim or sets refused:<reason>.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  # The policy of the body; NULL in nation mode and on a refused row.
+  column "label_declared_under" {
+    type = text
     null = true
   }
 
@@ -1350,6 +1388,25 @@ table "region_wear_trends" {
 
   column "observed_at" {
     type = timestamptz
+    null = true
+  }
+
+  # The class row's label (migration 20261214000000). NULL in nation mode. In
+  # label mode releasability_class holds label_key, and label_stamp_rollup()
+  # (trg_label_stamp_rollup) verifies the claim or sets refused:<reason>.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  # The policy of the body; NULL in nation mode and on a refused row.
+  column "label_declared_under" {
+    type = text
     null = true
   }
 
