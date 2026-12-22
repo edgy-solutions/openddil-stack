@@ -443,6 +443,8 @@ def read_no_body(kube: ReadKube) -> dict:
         raise Refusal("no-body shape: the table list did not come back")
     with_label = {a for t, a, _b, _c, _d in rows if t == "nb_col"}
     policy_table = any(t == "nb_pol_tbl" and b == "true" for t, _a, b, _c, _d in rows)
+    # An answer that does not say whether label_policy exists is unreadable, not absent.
+    shape_unread = not any(t == "nb_pol_tbl" for t, _a, _b, _c, _d in rows)
     existing = [t for t in LABELLED_TABLES if exists[t]]
     got = (store_read(kube, no_body_counts_sql(existing, with_label, policy_table), 5, "no-body counts")
            if existing or policy_table else [])
@@ -450,6 +452,9 @@ def read_no_body(kube: ReadKube) -> dict:
     if len(pol_ids) > 1:
         raise Refusal("label_policy: more than one row")
     pid = pol_ids[0] if pol_ids else None
+    unreadable = shape_unread or pid == ""   # a row with no id is a row we cannot read
+    if unreadable:
+        pid = None
     cnt = {a: (b, c, d) for t, a, b, c, d in got if t == "nb_cnt"}
     if set(cnt) != set(existing):
         raise Refusal("no-body counts: the table list did not come back")
@@ -470,7 +475,7 @@ def read_no_body(kube: ReadKube) -> dict:
         else:
             tables[t] = {"state": "counted", "rows": num(cnt[t][0]), "no_body": num(cnt[t][1]),
                          "body_under_store_id": num(cnt[t][2]) if pid is not None else None}
-    return {"label_policy": "present" if pid is not None else "absent",
+    return {"label_policy": "unreadable" if unreadable else ("present" if pid is not None else "absent"),
             "label_policy_id": pid, "tables": tables}
 
 
@@ -1127,6 +1132,10 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
     legacy = read_legacy(kube)
     after = read_counts(kube, tables)
     if policy_ids is not None:
+        if no_body["label_policy"] == "unreadable":
+            raise Refusal("accepted_list_no_body_unreadable: the store's no-body policy id could not be "
+                          "read (no answer, or a row with no id), so the list's ids cannot be "
+                          "compared; this is not an id mismatch")
         here = {policy.policy_id} | ({no_body["label_policy_id"]} if no_body["label_policy_id"] else set())
         if set(policy_ids) != here:
             raise Refusal(f"accepted_list_policy_mismatch: list={','.join(sorted(policy_ids))} "

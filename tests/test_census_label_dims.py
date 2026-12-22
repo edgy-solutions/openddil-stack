@@ -2108,3 +2108,75 @@ def test_the_loaders_take_parsed_sections_without_reading_the_file(tmp_path, mon
     assert cd.load_region_section(sections) == frozenset()
     assert cd.load_policy_ids(sections) == frozenset({POL_ID})
     assert cd.load_sidecar_rule(sections)["name"] == BOX["name"]
+
+
+# --- an unreadable no-body row is named, not reported as an id mismatch -------------------
+
+class _NoShapeAnswer(Fake):
+    """The store's label_policy answer is missing from the shape read."""
+
+    def _nb(self, sql):
+        r = super()._nb(sql)
+        if "'nb_tbl'" in sql:
+            r = _cp("\n".join(l for l in r.stdout.splitlines() if not l.startswith("nb_pol_tbl")) + "\n")
+        return r
+
+
+@pytest.mark.parametrize("make", [
+    lambda: Fake([asset("A1")], nb_tables=PID_TABLES, nb_policy=""),                      # a row with no id
+    lambda: _NoShapeAnswer([asset("A1")], nb_tables=PID_TABLES, nb_policy=STORE_ID),       # no shape answer
+])
+def test_m_an_unreadable_no_body_row_is_named_not_a_mismatch_and_exits_3(tmp_path, pol, capsys, make):
+    lst = _ids_list(tmp_path, [POL_ID, STORE_ID])    # a list that would match the real store
+    code, out, so, err = go(tmp_path, pol, make(), "--accepted-list", str(lst), capsys=capsys)
+    assert code == 3 and "REFUSED: accepted_list_no_body_unreadable" in err
+    assert "accepted_list_policy_mismatch" not in err
+    assert not out.exists() and so == ""
+
+
+def test_m_a_truly_absent_row_keeps_todays_behaviour(tmp_path, pol, capsys):
+    fake = Fake([asset("A1", {"data_rights_holder": []})], nb_policy=None, nb_policy_table=True)
+    code, _, _, err = go(tmp_path, pol, fake, "--accepted-list", str(_ids_list(tmp_path, [POL_ID])),
+                         capsys=capsys)
+    assert code == 0 and err == ""
+    (tmp_path / "b").mkdir()
+    fake = Fake([asset("A1")], nb_policy=None, nb_policy_table=True)
+    code, _, _, err = go(tmp_path / "b", pol, fake, "--accepted-list",
+                         str(_ids_list(tmp_path, [POL_ID, STORE_ID], name="two.json")), capsys=capsys)
+    assert code == 3 and "accepted_list_policy_mismatch" in err and "no_body_unreadable" not in err
+
+
+def test_m_ids_in_a_different_order_pass(tmp_path, pol, capsys):
+    fake = Fake([asset("A1", {"data_rights_holder": []})], nb_tables=PID_TABLES, nb_policy=STORE_ID)
+    code, _, _, err = go(tmp_path, pol, fake, "--accepted-list",
+                         str(_ids_list(tmp_path, [STORE_ID, POL_ID])), capsys=capsys)
+    assert code == 0 and err == ""
+
+
+def test_m_the_ids_check_runs_for_a_list_with_a_region_section(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")], nb_tables=PID_TABLES, nb_policy=STORE_ID)
+    lst = _region_list(tmp_path, [R1], ids=[POL_ID, OTHER_ID])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert code == 3 and "accepted_list_policy_mismatch" in err and not out.exists()
+
+
+def test_m_the_ids_check_runs_for_a_list_with_a_sidecar_rule(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")], nb_tables=PID_TABLES, nb_policy=STORE_ID)   # the list names only POL_ID
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(_box_list(tmp_path)), capsys=capsys)
+    assert code == 3 and "accepted_list_policy_mismatch" in err and not out.exists()
+
+
+def test_m_with_the_gate_a_matching_list_still_reaches_exit_4_on_a_real_gate_failure(tmp_path, pol, capsys):
+    fake = GateFake(stamp_index="index-b.json", rows=GOOD_ROWS, nb_policy=STORE_ID,
+                    nb_tables=PID_TABLES)
+    lst = _region_list(tmp_path, ids=[STORE_ID, POL_ID])
+    code, out, so, err = go(tmp_path, pol, fake, *_rflags(lst), capsys=capsys)
+    assert code == 4 and "no_body_id_mismatch" in err and "accepted_list_policy_mismatch" not in err
+    assert out.exists()
+
+
+def test_m_with_the_gate_an_unreadable_no_body_row_is_exit_3_and_the_gate_never_runs(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy="", nb_tables=PID_TABLES)
+    lst = _region_list(tmp_path, ids=[STORE_ID, POL_ID])
+    code, out, so, err = go(tmp_path, pol, fake, *_rflags(lst), capsys=capsys)
+    assert code == 3 and "accepted_list_no_body_unreadable" in err and not out.exists() and so == ""
