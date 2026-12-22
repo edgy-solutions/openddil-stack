@@ -251,7 +251,8 @@ def test_running_the_migration_twice_changes_nothing():
     ]))
     assert rows["a"][0][1:] == rows["b"][0][1:]
     names = rows["triggers"][0][0].split(",")
-    assert "trg_label_key_stamp" in names and names.count("trg_label_key_stamp") == 15
+    # 20261212000000 adds the stamp trigger on failure_episodes, the sixteenth.
+    assert "trg_label_key_stamp" in names and names.count("trg_label_key_stamp") == 16
     assert [n for n in names if n != "trg_label_key_stamp"] == [
         "trg_label_stamp_correlation", "trg_label_stamp_correlation_follow_ins",
         "trg_label_stamp_correlation_follow_upd", "trg_label_stamp_declaration"]
