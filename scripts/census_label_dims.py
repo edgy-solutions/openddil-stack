@@ -122,7 +122,7 @@ BEFORE ACTIVATION. Before activation at a tier: run the census with --gate,
 census prints for the accepted list with the hash of the list the project owner
 signed (the file includes its policy ids). Activation at that tier waits until they are equal and the census exits 0.
 
-NO-BODY COUNTS (C-3, design 6.7). Always, read only: label_policy present or absent,
+NO-BODY COUNTS (C-3, design 6.7). Always, read only: label_policy present, absent or unreadable,
 and for each labelled table (17 of migration 20261121000000 plus failure_episodes)
 its state, rows, rows with label IS NULL (no_body) and rows whose label policy is
 the store's (body_under_store_id). Counts only; no nation, holder, key or body
