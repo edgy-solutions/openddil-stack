@@ -270,9 +270,12 @@ class _Conn:
 
     def __init__(self, dsn: str):
         # Unbuffered byte pipes: the reader below keeps its own buffer, so a wait
-        # on the pipe never misses a line that was already read.
+        # on the pipe never misses a line that was already read. Errors go to a
+        # file, not a pipe: nothing here reads them while the session runs, and
+        # a full pipe would block psql.
+        self.err = tempfile.TemporaryFile()
         self.p = subprocess.Popen(["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-d", dsn],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
                                   bufsize=0)
         self.n = 0
         self.buf = b""
@@ -285,9 +288,10 @@ class _Conn:
         while True:
             while b"\n" not in self.buf:
                 left = deadline - time.monotonic()
-                assert left > 0 and select.select([self.p.stdout], [], [], left)[0], "psql did not answer: %r" % sql
+                assert left > 0 and select.select([self.p.stdout], [], [], left)[0], \
+                    "psql did not answer: %r%s" % (sql, self._errors())
                 chunk = os.read(self.p.stdout.fileno(), 65536)
-                assert chunk, "psql exited"
+                assert chunk, "psql exited%s" % self._errors()
                 self.buf += chunk
             raw, self.buf = self.buf.split(b"\n", 1)
             line = raw.decode("utf-8")
@@ -296,6 +300,13 @@ class _Conn:
             if line:
                 out.append(line)
 
+    def _errors(self) -> str:
+        """The end of what psql wrote to stderr so far, for a failure message."""
+        self.err.seek(0, os.SEEK_END)
+        self.err.seek(max(0, self.err.tell() - 2000))
+        text = self.err.read().decode("utf-8", "replace").strip()
+        return "; psql stderr: " + text if text else ""
+
     def close(self):
         try:
             self.p.stdin.close()
@@ -303,6 +314,7 @@ class _Conn:
         finally:
             if self.p.poll() is None:
                 self.p.kill()
+            self.err.close()
 
 
 def _with_database(fn):
@@ -385,3 +397,17 @@ def test_known_gap_declaration_committed_while_the_correlation_insert_is_open_le
     corr, decl = _interleave(decl_commits_first=True)
     assert decl == GOLDEN_1010
     assert corr == "refused:no_label_record"
+
+
+@requires_pg
+def test_the_session_helper_is_not_blocked_by_a_long_stderr():
+    # The helper's own check: far more warning text than a pipe holds must not
+    # stop the session from answering.
+    c = _Conn(os.environ["OPENDDIL_TEST_PG_DSN"])
+    try:
+        out = c.run("DO $$ BEGIN FOR i IN 1..4000 LOOP RAISE WARNING '%', repeat('w', 200); END LOOP; END $$;\n"
+                    "SELECT 'answered';", timeout=20.0)
+        assert out == ["answered"]
+        assert "WARNING" in c._errors()
+    finally:
+        c.close()
