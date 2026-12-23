@@ -120,6 +120,16 @@ def test_migration_sorts_after_the_migrations_it_was_built_on_and_is_in_atlas_su
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 
 
+def _sum_names(text):
+    return [x.split(" ", 1)[0] for x in text.splitlines()[1:] if x.strip()]
+
+
+def test_atlas_sum_lists_the_newest_base_migration_before_this_one():
+    names = _sum_names((lbv.MIGRATIONS / "atlas.sum").read_text(encoding="utf-8"))
+    assert NEWEST_BEFORE in names
+    assert names.index(NEWEST_BEFORE) < names.index(MIGRATION.name)
+
+
 def test_sorts_after_base_helper_with_made_up_lists():
     base = ["20261101000000_a.sql", NEWEST_BEFORE]
     name = "20261224000000_x.sql"
