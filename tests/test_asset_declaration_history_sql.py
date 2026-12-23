@@ -15,8 +15,12 @@ Fixtures use invented values only.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
+import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 TESTS = Path(__file__).parent
 _spec = importlib.util.spec_from_file_location("label_body_verify_helpers_hist", TESTS / "test_label_body_verify_sql.py")
@@ -192,3 +196,128 @@ def test_an_unknown_source_and_a_nation_key_in_the_history_are_refused():
         proc = lbv._run_psql("\n".join(
             ["\\set ON_ERROR_STOP 1", "BEGIN;", lbv.FRESH_GUARD, lbv._chain(), body, "ROLLBACK;", ""]))
         assert proc.returncode != 0 and name in proc.stderr
+
+
+# --- postgres: a populated store, a held lock, a shared declared_at, served shapes ---
+
+def _previous() -> Path:
+    return sorted(f for f in lbv.MIGRATIONS.glob("*.sql") if f.name < MIGRATION.name)[-1]
+
+
+def _corr(serial: str, asset: str, at: str) -> str:
+    return ("INSERT INTO asset_correlation (serial, asset_id, edge_id, originator_nation, declared_by, declared_at, "
+            "source) VALUES (%s, %s, 'edge-01', 'ATL', 'person-1', %s, 'declare');"
+            % (lbv._lit(serial), lbv._lit(asset), lbv._lit(at)))
+
+
+@requires_pg
+def test_migration_on_a_store_that_holds_declarations_and_correlations():
+    rows_in = []
+    for n, at in enumerate((T1, T2, T3), 1):
+        v = _values(at, None, asset="A%d" % n, serial="S%d" % n)
+        del v["amend_reason"]
+        rows_in += ["INSERT INTO asset_declaration (%s) VALUES (%s);" % (", ".join(v), ", ".join(v.values())),
+                    _corr("S%d" % n, "A%d" % n, at)]
+    snap = lambda t: ("SELECT %s, x FROM (SELECT md5((to_jsonb(a) - 'amend_reason')::text) AS x FROM asset_declaration a "
+                      "UNION ALL SELECT md5(to_jsonb(c)::text) FROM asset_correlation c) s ORDER BY x;" % lbv._lit(t))
+    counts = ("SELECT 'n', (SELECT count(*) FROM asset_declaration), (SELECT count(*) FROM asset_correlation), "
+              "(SELECT count(*) FROM %s), (SELECT count(*) FROM asset_declaration WHERE amend_reason IS NOT NULL);" % HIST)
+    amend = _archive_upsert(_values(T3, {"data_rights_holder": ["H1"]}, "amend-dims", "r", asset="A1"))
+    rows = lbv._run("\n".join(rows_in + [snap("b"), lbv._strip_txn(MIGRATION), snap("a"), counts, amend,
+                                         _hist("h")]), upto=_previous())
+    assert rows["b"] == rows["a"] and len(rows["a"]) == 6
+    assert rows["n"] == [["3", "3", "0", "0"]]
+    # The widened check admits the new source on a store that had rows, and the old row is archived.
+    assert rows["h"] == [["A1", "01:00", "-", "declare", "-"]]
+
+
+def _psql_dsn(dbname: str) -> str:
+    parts = urlsplit(os.environ["OPENDDIL_TEST_PG_DSN"])
+    return urlunsplit(parts._replace(path="/" + dbname))
+
+
+def _psql_in(dbname: str, script: str, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-d", _psql_dsn(dbname)],
+                          input=script, capture_output=True, text=True, encoding="utf-8", timeout=120)
+    if check:
+        assert proc.returncode == 0, proc.stderr
+    return proc
+
+
+@requires_pg
+def test_a_lock_timeout_leaves_the_migration_unapplied():
+    # Needs committed state and a second session, so it uses its own database.
+    name = "hist_lock_%d_%d" % (os.getpid(), int(time.time()))
+    admin = os.environ["OPENDDIL_TEST_PG_DSN"]
+    subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", admin, "-c", 'CREATE DATABASE "%s"' % name],
+                   check=True, capture_output=True, text=True)
+    holder = None
+    try:
+        _psql_in(name, "BEGIN;\n" + lbv._chain(upto=_previous()) + "\nCOMMIT;\n")
+        state = ("SELECT to_regclass('public.%s') IS NULL, "
+                 "NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'asset_declaration' "
+                 "AND column_name = 'amend_reason'), "
+                 "NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname IN ('asset_declaration_source_check', "
+                 "'asset_correlation_source_check') AND pg_get_constraintdef(oid) LIKE '%%amend-dims%%')" % HIST)
+        assert _psql_in(name, state).stdout.strip() == "t|t|t"
+        # Another session holds a read lock on a table the file alters.
+        holder = subprocess.Popen(
+            ["psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-d", _psql_dsn(name), "-c",
+             "BEGIN; SELECT count(*) FROM asset_declaration; SELECT pg_sleep(60);"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        waiting = ("SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+                   "WHERE c.relname = 'asset_declaration' AND l.granted AND l.pid <> pg_backend_pid()")
+        for _ in range(100):
+            if _psql_in(name, waiting).stdout.strip() != "0":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("the lock holder did not start")
+        proc = _psql_in(name, MIGRATION.read_text(encoding="utf-8"), check=False)
+        assert proc.returncode != 0 and "lock timeout" in proc.stderr, proc.stderr
+        # Nothing half-done: the new table, the column and the widened checks are all absent.
+        assert _psql_in(name, state).stdout.strip() == "t|t|t"
+    finally:
+        if holder is not None:
+            holder.kill()
+            holder.communicate()
+        subprocess.run(["psql", "-X", "-q", "-d", admin, "-c", 'DROP DATABASE IF EXISTS "%s" WITH (FORCE)' % name],
+                       capture_output=True, text=True)
+
+
+@requires_pg
+def test_known_gap_two_amends_with_one_declared_at_lose_the_first():
+    # KNOWN GAP: the second amend should keep the first in the history, or be refused. The projector's
+    # archive step copies only a record with an older declared_at ("<"), so a second amend with the same
+    # declared_at overwrites the first in asset_declaration and nothing is archived.
+    first = _archive_upsert(_values(T1, None))
+    one = _archive_upsert(_values(T2, {"data_rights_holder": ["H1"]}, "amend-dims", "reason-one"))
+    two = _archive_upsert(_values(T2, {"data_rights_holder": ["H2"]}, "amend-dims", "reason-two"))
+    rows = lbv._run("\n".join([first, one, _hist("h1"), two, _hist("h2"), _now("now")]))
+    assert rows["h1"] == rows["h2"] == [["A1", "01:00", "-", "declare", "-"]]
+    assert rows["now"] == [["02:00", '{"data_rights_holder": ["H2"]}', "amend-dims", "reason-two"]]
+
+
+@requires_pg
+def test_amend_reason_is_in_no_view_or_function_a_reader_uses():
+    # Views, materialised views and function bodies of the whole chain, with the migration applied.
+    scan = ("SELECT %s, kind || ':' || name FROM ("
+            "SELECT 'view' AS kind, schemaname || '.' || viewname AS name, definition AS body FROM pg_views "
+            "WHERE schemaname NOT IN ('pg_catalog', 'information_schema') "
+            "UNION ALL SELECT 'matview', schemaname || '.' || matviewname, definition FROM pg_matviews "
+            "UNION ALL SELECT 'function', p.oid::regprocedure::text, p.prosrc FROM pg_proc p "
+            "JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.prokind IN ('f', 'p')) s "
+            "WHERE body ILIKE '%%amend_reason%%' ORDER BY 2;")
+    sanity = "SELECT 'n', count(*) FROM pg_views WHERE schemaname = 'public';"
+    rows = lbv._run("\n".join([scan % lbv._lit("hit"), sanity]))
+    assert "hit" not in rows
+    assert int(rows["n"][0][0]) > 0
+
+
+def test_known_gap_the_publication_carries_amend_reason_of_asset_declaration():
+    # KNOWN GAP: amend_reason is operator free text and should not be served to clients. electrify.sql adds
+    # asset_declaration to the publication with no column list, so the column is published; the history
+    # table is the only one kept out. A column list (or a shape that names columns) should replace this.
+    sql = (lbv.REPO_ROOT / "electric" / "electrify.sql").read_text(encoding="utf-8")
+    assert "ALTER PUBLICATION electric_publication ADD TABLE public.asset_declaration;" in sql
+    assert not re.search(r"public\.asset_declaration\s*\(", sql)
