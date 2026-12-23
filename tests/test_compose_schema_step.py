@@ -172,7 +172,14 @@ def command_words(service):
 
 
 def names_database(service, db=DB):
-    """True when an environment value or a command argument names the db host."""
+    """True when an environment value or a command argument names the db host.
+
+    This is the only way the tests find a service that needs the tables. A
+    service that reaches the database by another route (a network alias, a
+    host name put together from another variable, an address kept in a file)
+    is not found, and nothing here lists the services that ought to be found.
+    A new service of that kind needs its own line in these tests.
+    """
     pattern = re.compile(r"(?<![\w.-])" + re.escape(db) + r"(?![\w-])")
     texts = list(environment(service).values()) + [str(w) for w in command_words(service)]
     return any(pattern.search(t) for t in texts)

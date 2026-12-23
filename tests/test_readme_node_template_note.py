@@ -28,3 +28,10 @@ def test_readme_says_the_node_template_folder_cannot_be_installed_while_it_has_n
 def test_note_is_gone_once_the_folder_can_be_installed_or_is_removed():
     if (FOLDER / "Chart.yaml").is_file() or not FOLDER.is_dir():
         assert NOTE not in _readme(), "the note is stale: the folder has a Chart.yaml or is gone"
+
+
+def test_readme_does_not_say_the_folder_applies_the_schema_while_it_cannot_be_installed():
+    if "helm/openddil-node" in _readme() and not (FOLDER / "Chart.yaml").is_file():
+        assert "automatically applies schema contracts" not in _readme(), (
+            "the README says the folder applies the schema by itself, "
+            "beside the note that it cannot be installed")
