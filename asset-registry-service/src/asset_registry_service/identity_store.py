@@ -49,6 +49,21 @@ ASSET_ID_SCHEME = "asset_id"
 IDENTITY_SCHEME = "identity"
 MAX_ATTEMPTS = 3
 
+# Declarations the agent read and did not write, by reason. In-process: it restarts at zero with the
+# process. A declaration that is written, or that raises (the offset then stays), is not counted.
+DROP_REASONS = ("retries_exhausted", "not_a_declaration", "bad_record")
+_dropped: dict[str, int] = {reason: 0 for reason in DROP_REASONS}
+
+
+def dropped_declarations() -> dict[str, int]:
+    """A copy of the running count of dropped declarations, keyed by reason."""
+    return dict(_dropped)
+
+
+def _count_drop(reason: str) -> int:
+    _dropped[reason] += 1
+    return _dropped[reason]
+
 
 @dataclass(frozen=True)
 class Outcome:
@@ -97,13 +112,19 @@ async def handle_declaration(raw: "bytes | str", *, tier: str, pool: Any = None)
     advance past a declaration that was not written."""
     record = parse_declaration(raw)
     if record is None:
-        log.warning("declaration skipped: not a JSON object with an asset_id")
+        log.warning(
+            "declaration skipped: not a JSON object with an asset_id (not_a_declaration count %d)",
+            _count_drop("not_a_declaration"),
+        )
         return None
     try:
         return await process_declaration(record, tier=tier, pool=pool)
     except Exception as exc:  # noqa: BLE001
         if _bad_record(exc):
-            log.warning("declaration for %r skipped: %s: %s", record.get("asset_id"), type(exc).__name__, exc)
+            log.warning(
+                "declaration for %r skipped: %s: %s (bad_record count %d)",
+                record.get("asset_id"), type(exc).__name__, exc, _count_drop("bad_record"),
+            )
             return None
         raise
 
@@ -125,7 +146,10 @@ async def process_declaration(
             return Outcome(out.kind, out.declaration, out.identity, out.reason, attempt)
         except asyncpg.UniqueViolationError as exc:
             log.info("declaration %s: unique violation on attempt %d (%s)", ref[:12], attempt, exc.constraint_name)
-    log.error("declaration %s: still racing after %d attempts; not written", ref[:12], max_attempts)
+    log.error(
+        "declaration %s: still racing after %d attempts; not written (retries_exhausted count %d)",
+        ref[:12], max_attempts, _count_drop("retries_exhausted"),
+    )
     return Outcome("retries_exhausted", ref, attempts=max_attempts)
 
 
