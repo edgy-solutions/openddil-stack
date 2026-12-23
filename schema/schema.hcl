@@ -2497,6 +2497,17 @@ table "asset_declaration" {
     type = text
     null = true
   }
+
+  # Per dimension key, who had the authority to widen it: "holder" or
+  # "central". NULL when nothing was widened (migration 20261223000000).
+  column "authority" {
+    type = jsonb
+    null = true
+  }
+
+  check "asset_declaration_authority_check" {
+    expr = "authority IS NULL OR jsonb_typeof(authority) = 'object'"
+  }
 }
 
 # -----------------------------------------------------------------------------
@@ -2581,6 +2592,17 @@ table "asset_declaration_history" {
   column "amend_reason" {
     type = text
     null = true
+  }
+
+  # Per dimension key, who had the authority to widen it: "holder" or
+  # "central". NULL when nothing was widened (migration 20261223000000).
+  column "authority" {
+    type = jsonb
+    null = true
+  }
+
+  check "asset_declaration_history_authority_check" {
+    expr = "authority IS NULL OR jsonb_typeof(authority) = 'object'"
   }
 
   column "replaced_at" {
