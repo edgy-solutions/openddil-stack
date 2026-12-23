@@ -94,9 +94,10 @@ def test_the_history_has_the_declarations_columns_in_the_migration_and_in_hcl():
     create = re.search(r'CREATE TABLE IF NOT EXISTS "public"\."%s" \((.*?)\n\);' % HIST, _code(), re.S).group(1)
     columns = re.findall(r'^  "(\w+)" ', create, re.M)
     assert columns == COLUMNS + ["replaced_at"]
-    assert columns == re.findall(r'column "(\w+)" \{', lbv._hcl_table(HIST))
+    # schema.hcl is the desired state after every migration: authority (20261223000000) sits before replaced_at.
+    assert columns[:-1] + ["authority", "replaced_at"] == re.findall(r'column "(\w+)" \{', lbv._hcl_table(HIST))
     current = set(re.findall(r'column "(\w+)" \{', lbv._hcl_table("asset_declaration")))
-    assert current - set(columns) == {"updated_at", "label_key", "label"}
+    assert current - set(columns) == {"updated_at", "label_key", "label", "authority"}
 
 
 def test_the_dims_check_is_the_declarations_own():
