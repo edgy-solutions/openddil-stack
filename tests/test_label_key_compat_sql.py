@@ -163,13 +163,31 @@ def test_schema_hcl_matches_for_the_17_tables_and_the_two_new_ones():
         assert 'column "%s"' % c in registry
 
 
-def test_hcl_tables_with_the_pair_are_the_17_plus_failure_episodes():
+# The three regional rollup tables carry the pair too (20260908000000), are keyed
+# by region and releasability class, and have no label_key column: the label key
+# migrations and the backfill do not cover them. Until the description file was
+# brought to the migrations it did not show their pair, and this test read as
+# "the 17 plus failure_episodes". It pins what is there; whether a rollup row
+# should carry a label key is not decided here.
+#
+# asset_registry (20260906000000 added the pair) is described in the file too,
+# and carries the pair without a label key.
+ROLLUPS_WITH_THE_PAIR_AND_NO_LABEL_KEY = {"region_fleet_summary", "region_top_factors", "region_wear_trends"}
+
+
+def test_hcl_tables_with_the_pair_are_the_17_plus_failure_episodes_the_registry_and_the_rollups():
     src = HCL.read_text(encoding="utf-8")
     carriers = set()
     for m in re.finditer(r'^table "(\w+)" \{\n(.*?)^\}\n', src, re.S | re.M):
         if 'column "originator_nation"' in m.group(2) and 'column "releasable_to"' in m.group(2):
             carriers.add(m.group(1))
-    assert carriers == set(TABLES) | {"failure_episodes"}
+    assert carriers == (
+        set(TABLES) | {"failure_episodes", "asset_registry"} | ROLLUPS_WITH_THE_PAIR_AND_NO_LABEL_KEY)
+
+
+def test_hcl_rollup_tables_have_no_label_key_column():
+    for t in sorted(ROLLUPS_WITH_THE_PAIR_AND_NO_LABEL_KEY):
+        assert 'column "label_key"' not in _hcl_table(t), t
 
 
 def test_failure_episodes_hcl_keeps_its_own_label_columns_and_checks():
