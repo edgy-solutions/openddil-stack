@@ -14,7 +14,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
+import select
+import subprocess
+import tempfile
+import time
 from pathlib import Path
 
 TESTS = Path(__file__).parent
@@ -256,3 +261,118 @@ def test_running_the_migration_twice_changes_nothing():
     assert [n for n in names if n != "trg_label_key_stamp"] == [
         "trg_label_stamp_correlation", "trg_label_stamp_correlation_follow_ins",
         "trg_label_stamp_correlation_follow_upd", "trg_label_stamp_declaration"]
+
+
+# --- two connections ----------------------------------------------------------
+
+class _Conn:
+    """One psql session driven line by line, so that the order of two sessions is fixed."""
+
+    def __init__(self, dsn: str):
+        self.p = subprocess.Popen(["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-d", dsn],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, encoding="utf-8")
+        self.n = 0
+
+    def run(self, sql: str, timeout: float = 60.0) -> list[str]:
+        self.n += 1
+        mark = "sync-%d" % self.n
+        self.p.stdin.write(sql + "\nSELECT '%s';\n" % mark)
+        self.p.stdin.flush()
+        out, deadline = [], time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            assert left > 0 and select.select([self.p.stdout], [], [], left)[0], "psql did not answer: %r" % sql
+            line = self.p.stdout.readline().rstrip("\n")
+            assert line != "" or self.p.poll() is None, "psql exited"
+            if line == mark:
+                return out
+            if line:
+                out.append(line)
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=30)
+        finally:
+            if self.p.poll() is None:
+                self.p.kill()
+
+
+def _with_database(fn):
+    """Build a throwaway database holding the whole chain, committed, call fn(dsn), drop it."""
+    admin = os.environ["OPENDDIL_TEST_PG_DSN"]
+    name = "conc_%d_%d" % (os.getpid(), int(time.time()))
+    dsn = admin.rsplit("/", 1)[0] + "/" + name
+    made = lbv._run_psql("CREATE DATABASE %s;" % name)
+    assert made.returncode == 0, made.stderr
+    try:
+        db = _apply_chain(dsn)
+        assert db.returncode == 0, db.stderr
+        return fn(dsn)
+    finally:
+        lbv._run_psql("DROP DATABASE IF EXISTS %s WITH (FORCE);" % name)
+
+
+def _apply_chain(dsn: str) -> subprocess.CompletedProcess:
+    fd, path = tempfile.mkstemp(suffix=".sql", text=False)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(("\\set ON_ERROR_STOP 1\nBEGIN;\n%s\nCOMMIT;\n" % lbv._chain()).encode("utf-8"))
+        return subprocess.run(["psql", "-X", "-q", "-A", "-t", "-d", dsn, "-f", path],
+                              capture_output=True, text=True, encoding="utf-8", timeout=180)
+    finally:
+        os.unlink(path)
+
+
+def _corr_key(c: _Conn, serial: str) -> str:
+    out = c.run("SELECT coalesce(label_key, '%s') FROM asset_correlation WHERE serial = %s;" % (NULL, lbv._lit(serial)))
+    assert len(out) == 1, out
+    return out[0]
+
+
+def _interleave(decl_commits_first: bool) -> tuple[str, str]:
+    """Run one declaration insert and one correlation insert, overlapping in time,
+    in two sessions. Returns (correlation key, declaration key) once both are committed."""
+    def go(dsn: str) -> tuple[str, str]:
+        setup, d, c, look = _Conn(dsn), _Conn(dsn), _Conn(dsn), _Conn(dsn)
+        try:
+            setup.run(_active(A, DECL_A))
+            if decl_commits_first:
+                # The declaration commits while the correlation's transaction is open.
+                c.run("BEGIN;\n" + _corr_row("s1", "1010"))
+                d.run(_decl_row("1010", "ATL", [], {"data_rights_holder": ["H1"]}))
+                c.run("COMMIT;")
+            else:
+                # The correlation commits while the declaration's transaction is open.
+                d.run("BEGIN;\n" + _decl_row("1010", "ATL", [], {"data_rights_holder": ["H1"]}))
+                c.run(_corr_row("s1", "1010"))
+                d.run("COMMIT;")
+            dk = look.run("SELECT label_key FROM asset_declaration WHERE asset_id = '1010';")[0]
+            return _corr_key(look, "s1"), dk
+        finally:
+            for x in (setup, d, c, look):
+                x.close()
+    return _with_database(go)
+
+
+@requires_pg
+def test_known_gap_correlation_insert_committed_while_its_declaration_insert_is_open_stays_refused():
+    # KNOWN GAP: the declaration's AFTER trigger restamps the correlations it can
+    # see; the one committed meanwhile is not visible to it, so nothing heals the
+    # correlation. It should end with the declaration's key, as it does when the
+    # declaration commits first.
+    corr, decl = _interleave(decl_commits_first=False)
+    assert decl == GOLDEN_1010
+    assert corr == "refused:no_label_record"
+
+
+@requires_pg
+def test_known_gap_declaration_committed_while_the_correlation_insert_is_open_leaves_it_refused():
+    # KNOWN GAP: the correlation's BEFORE trigger read the declaration table
+    # before the declaration committed and its row is committed after, with the
+    # refused stamp; the declaration's AFTER trigger could not see it. It should
+    # end with the declaration's key.
+    corr, decl = _interleave(decl_commits_first=True)
+    assert decl == GOLDEN_1010
+    assert corr == "refused:no_label_record"
