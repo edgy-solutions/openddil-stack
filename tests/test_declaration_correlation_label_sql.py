@@ -358,10 +358,12 @@ def _interleave(decl_commits_first: bool) -> tuple[str, str]:
 
 @requires_pg
 def test_known_gap_correlation_insert_committed_while_its_declaration_insert_is_open_stays_refused():
-    # KNOWN GAP: the declaration's AFTER trigger restamps the correlations it can
-    # see; the one committed meanwhile is not visible to it, so nothing heals the
-    # correlation. It should end with the declaration's key, as it does when the
-    # declaration commits first.
+    # KNOWN GAP: the declaration's AFTER trigger ran at its insert, before the
+    # correlation existed, and the correlation's BEFORE trigger could not see the
+    # uncommitted declaration, so it stamped the refusal. No insert heals it
+    # afterwards; only an update of the correlation, or a declaration update that
+    # changes its label, restamps it. It should end with the declaration's key,
+    # as it does when the two inserts do not overlap.
     corr, decl = _interleave(decl_commits_first=False)
     assert decl == GOLDEN_1010
     assert corr == "refused:no_label_record"
@@ -370,9 +372,10 @@ def test_known_gap_correlation_insert_committed_while_its_declaration_insert_is_
 @requires_pg
 def test_known_gap_declaration_committed_while_the_correlation_insert_is_open_leaves_it_refused():
     # KNOWN GAP: the correlation's BEFORE trigger read the declaration table
-    # before the declaration committed and its row is committed after, with the
-    # refused stamp; the declaration's AFTER trigger could not see it. It should
-    # end with the declaration's key.
+    # before the declaration committed, and stamped the refusal; the declaration's
+    # AFTER trigger then ran and could not see the uncommitted correlation. The
+    # row stays refused until the correlation is updated or the declaration's
+    # label changes. It should end with the declaration's key.
     corr, decl = _interleave(decl_commits_first=True)
     assert decl == GOLDEN_1010
     assert corr == "refused:no_label_record"
