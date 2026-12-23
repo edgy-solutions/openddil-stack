@@ -35,3 +35,13 @@ def test_readme_does_not_say_the_folder_applies_the_schema_while_it_cannot_be_in
         assert "automatically applies schema contracts" not in _readme(), (
             "the README says the folder applies the schema by itself, "
             "beside the note that it cannot be installed")
+
+
+def test_no_readme_line_calls_the_folder_a_helm_chart_while_it_has_no_chart_file():
+    if (FOLDER / "Chart.yaml").is_file():
+        return
+    for number, line in enumerate(_readme().splitlines(), start=1):
+        if "helm/openddil-node" in line:
+            assert "Helm chart" not in line, (
+                f"README line {number} calls helm/openddil-node a Helm chart, "
+                "and the folder has no Chart.yaml")

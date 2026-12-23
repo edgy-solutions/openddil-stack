@@ -139,7 +139,7 @@ Each repo in the OpenDDIL polyrepo includes these files for AI assistant context
 ## Repository Structure
 
 ```
-openddil-stack/          ← You are here (HQ infra & unified Helm chart at helm/openddil-node/)
+openddil-stack/          ← You are here (HQ infra; two Helm templates at helm/openddil-node/, not an installable chart)
 openddil-contracts/      ← Protobuf event schemas
 openddil-edge-dotnet/    ← .NET Edge SDK (Outbox + Relay)
 openddil-edge-python/    ← Python Edge SDK (Outbox + Relay)
