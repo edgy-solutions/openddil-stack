@@ -47,7 +47,9 @@ In a DDIL environment, we cannot wait for sensor data to travel to Central Comma
 # Start all services
 docker compose up -d
 
-# Watch Atlas apply the schema on first boot
+# Watch Atlas apply the schema on first boot. The services that read the
+# tables wait for this step; if it fails, `docker compose up` reports that
+# the dependency failed to complete and they do not start.
 docker compose logs -f atlas-init
 
 # Apply ElectricSQL publication (one-time, after Atlas completes)
