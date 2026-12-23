@@ -1,7 +1,7 @@
 """
 The region rollups and asset_registry carry a label in the store:
-schema/migrations/20261214000000_region_registry_label.sql, whose design is
-DESIGN-region-aggregates-label. It needs 20261213000000 (declaration labels).
+schema/migrations/20261214000000_region_registry_label.sql, built from the
+region-aggregates label design. It needs 20261213000000 (declaration labels).
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip). Each
