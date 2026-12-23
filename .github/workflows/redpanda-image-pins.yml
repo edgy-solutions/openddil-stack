@@ -20,4 +20,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check Redpanda image pins in Compose files
-        run: bash scripts/check-redpanda-image-pins.sh
+        run: bash scripts/check-redpanda-image-pins.sh && bash scripts/test-check-redpanda-image-pins.sh
