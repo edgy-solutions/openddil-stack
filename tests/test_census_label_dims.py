@@ -1,0 +1,981 @@
+"""
+scripts/census_label_dims.py: the census of declarations that state no value for
+a dimension the policy declares (DRAFT-SPEC-label-dims-site-and-census, Part A).
+The checks of A7: 1 to 6 offline with the store and kubectl faked; 7 and 8
+against postgres when OPENDDIL_TEST_PG_DSN is set (skipped otherwise, exactly as
+tests/test_label_body_verify_sql.py skips; CI fails the job on any skip).
+
+Fixtures use invented values only: nations ATL, BDR, CRD; holders H1, H2;
+policy ids urn:oid:1.3.6.1.4.1.32473.N.
+"""
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+TESTS = Path(__file__).parent
+REPO_ROOT = TESTS.parent
+SCRIPT = REPO_ROOT / "scripts" / "census_label_dims.py"
+POLICIES = TESTS / "policies"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+cd = _load("census_label_dims_offline", SCRIPT)
+lbv = _load("label_body_verify_helpers_census", TESTS / "test_label_body_verify_sql.py")
+requires_pg = lbv.requires_pg
+
+# Values that must never reach the output (every nation and holder used below).
+SECRET_VALUES = ("ATL", "BDR", "CRD", "H1", "H2", "H9", "L1", "L2", "L9")
+
+
+def _cp(stdout="", returncode=0, stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+# --- policy files -------------------------------------------------------------
+
+def _policy_file(tmp_path: Path, extra_dims: list | None = None, name: str = "policy.json") -> Path:
+    data = json.loads((POLICIES / "policy-first-dimension.json").read_text(encoding="utf-8"))
+    data["policy"]["dimensions"] += extra_dims or []
+    p = tmp_path / name
+    p.write_text(json.dumps(data), encoding="utf-8", newline="\n")
+    return p
+
+
+CLEARANCE = {"name": "clearance", "type": "hierarchical", "author": False,
+             "vocabulary": ["L1", "L2"], "owner": "rights-steward"}
+
+
+@pytest.fixture
+def pol(tmp_path):
+    return _policy_file(tmp_path)
+
+
+@pytest.fixture
+def pol2(tmp_path):
+    return _policy_file(tmp_path, [CLEARANCE], "policy2.json")
+
+
+@pytest.fixture
+def pol_nation_only():
+    return POLICIES / "policy-nation-only.json"
+
+
+# --- the fake store and cluster -----------------------------------------------
+
+def dep(name, containers):
+    return {"metadata": {"name": name}, "spec": {"template": {"spec": {"containers": containers}}}}
+
+
+def pod(dep_name, phase="Running"):
+    return {"metadata": {"name": f"{dep_name}-abc12-xyz",
+                         "ownerReferences": [{"kind": "ReplicaSet", "name": f"{dep_name}-abc12"}]},
+            "status": {"phase": phase}}
+
+
+URN_A = "urn:oid:1.3.6.1.4.1.32473.7"
+URN_EX = "urn:oid:1.3.6.1.4.1.32473.8"
+URN_FILE = "urn:oid:1.3.6.1.4.1.32473.9"
+RULES = {"overrides": {URN_A: "ATL", URN_EX: "exempt"}, "rules": [{"name": "r", "match": {}, "nation": "BDR"}]}
+FILE_DOC = {"default_originator_nation": "ATL",
+            "assets": {URN_FILE: {"originator_nation": "ATL", "releasable_to": [],
+                                  "declared_by": "owner-1", "declared_at": "2026-01-01T00:00:00Z"}}}
+SIM_CFG = {"parts_availability": {"sites": {"site-a": {"nation": "CRD"}}}}
+
+
+def ingest_dep(rules=RULES, value_from=False):
+    env = [{"name": "OPENDDIL_EDGE_ID", "value": "edge-1"}]
+    env.append({"name": "DIS_NATION_RULES", "valueFrom": {"configMapKeyRef": {"name": "x", "key": "y"}}}
+               if value_from else {"name": "DIS_NATION_RULES", "value": json.dumps(rules)})
+    return dep("ingest", [{"name": "sidecar", "env": env}])
+
+
+MAPPER_DEP = dep("mapper", [{"name": "m", "volumeMounts": [{"mountPath": "/ontology"}]}])
+SIM_DEP = dep("sim", [{"name": "s", "env": [
+    {"name": "LOGISTICS_SIM_CONFIG_PATH", "value": "/cfg/sim.yaml"},
+    {"name": "LOGISTICS_SIM_RELEASABILITY_EDGE_DEFAULTS", "value": "edge-1=ATL"},
+    {"name": "LOGISTICS_SIM_SITE_NATION", "value": "BDR"}]}])
+ALL_DEPS = [ingest_dep(), MAPPER_DEP, SIM_DEP]
+FILES = {"/ontology/releasability.yaml": json.dumps(FILE_DOC), "/cfg/sim.yaml": json.dumps(SIM_CFG)}
+
+
+def asset(id_, dims=None, by="owner-1", at="2026-02-01 00:00:00+00"):
+    return ["asset", id_, "", "", by, at, "" if dims is None else json.dumps(dims), ""]
+
+
+def site(id_, dims=None, kind="site", status="active", by="owner-2", at="2026-03-01 00:00:00+00",
+         records="entity"):
+    return ["site", id_, kind, status, by, at, "" if dims is None else json.dumps(dims), records]
+
+
+class Fake:
+    """kubectl and bash, faked. `rows` are census rows; `site_table` says whether
+    site_declaration exists and `site_cols` its columns."""
+
+    def __init__(self, rows=(), deployments=(), files=None, site_table=False, site_dims_col=True,
+                 asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None):
+        self.rows, self.deployments = list(rows), list(deployments)
+        self.files = dict(FILES if files is None else files)
+        self.site_table, self.site_dims_col, self.asset_dims_col = site_table, site_dims_col, asset_dims_col
+        self.records_col = records_col
+        self.drift, self.guard_rc, self.fail, self.psql_out = drift, guard_rc, fail, psql_out
+        self.calls: list[list[str]] = []
+        self.counts_seen: dict[str, int] = {}
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        if argv[0] == "bash":
+            return _cp("cluster: ctx-a (asserted)\n", self.guard_rc, "")
+        assert argv[:5] == ["kubectl", "--context", "ctx-a", "-n", "ns-a"], argv
+        verb = argv[5]
+        if self.fail == verb + ":" + argv[6]:
+            return _cp("", 1, "boom")
+        if verb == "get":
+            if argv[6] == "deployments":
+                return _cp(json.dumps({"items": self.deployments}))
+            names = {d["metadata"]["name"] for d in self.deployments}
+            return _cp(json.dumps({"items": [pod(n) for n in sorted(names)]}))
+        if "cat" in argv:
+            path = argv[-1]
+            if self.fail == "cat" or path not in self.files:
+                return _cp("", 1, "no such file")
+            return _cp(self.files[path])
+        return self._psql(argv[-1])
+
+    def _psql(self, sql):
+        if self.fail == "psql":
+            return _cp("", 1, "psql boom")
+        if self.psql_out is not None:
+            return _cp(self.psql_out)
+        if "information_schema.columns" in sql:
+            lines = [f"tbl\tasset_declaration\ttrue", f"tbl\tsite_declaration\t{'true' if self.site_table else 'false'}"]
+            for c in ("asset_id", "declared_by", "declared_at") + (("dims",) if self.asset_dims_col else ()):
+                lines.append(f"col\tasset_declaration\t{c}")
+            if self.site_table:
+                for c in ("declaration_id", "kind", "status", "declared_by", "declared_at") + \
+                        (("dims",) if self.site_dims_col else ()) + (("records",) if self.records_col else ()):
+                    lines.append(f"col\tsite_declaration\t{c}")
+            return _cp("\n".join(lines + ["end\t\t"]) + "\n")
+        if "'count'" in sql:
+            table = re.search(r"FROM (\w+)", sql).group(1)
+            n = {"asset_declaration": sum(1 for r in self.rows if r[0] == "asset"),
+                 "site_declaration": sum(1 for r in self.rows if r[0] == "site")}[table]
+            seen = self.counts_seen.get(table, 0)
+            self.counts_seen[table] = seen + 1
+            return _cp(f"count\t{n + (self.drift if seen else 0)}\t\nend\t\t\n")
+        assert "'asset'" in sql, sql
+        return _cp("".join("\t".join(r) + "\n" for r in self.rows) + "end" + "\t" * 7 + "\n")
+
+
+ARGS = ["-n", "ns-a", "--pod", "pod-0"]
+
+
+def _helm(tmp_path):
+    g = tmp_path / "helm" / "scripts" / "lib"
+    g.mkdir(parents=True, exist_ok=True)
+    (g / "require-cluster.sh").write_text("echo 'cluster: ctx-a (asserted)'\n", encoding="utf-8")
+    return tmp_path / "helm"
+
+
+def go(tmp_path, policy, fake, *flags, capsys=None):
+    """Run main. Returns (exit code, out dir, stdout, stderr)."""
+    out = tmp_path / "out"
+    code = cd.main(["--policy", str(policy), "--helm-dir", str(_helm(tmp_path)), *ARGS,
+                    "--out", str(out), *flags], run=fake)
+    cap = capsys.readouterr() if capsys else None
+    return code, out, (cap.out if cap else ""), (cap.err if cap else "")
+
+
+def listed(stdout):
+    """(source, id, dimension, verdict) of each listed line."""
+    rows = []
+    for line in stdout.splitlines():
+        f = line.split("\t")
+        if len(f) == 6:
+            rows.append(tuple(f[:4]))
+    return rows
+
+
+def result_json(out):
+    return json.loads((out / "census.json").read_text(encoding="utf-8"))
+
+
+# --- A7.1: one fixture per source, none stating the dimension ------------------
+
+def test_every_source_is_listed_under_its_own_id_when_none_states_the_dimension(tmp_path, pol, capsys):
+    fake = Fake([asset("A1"), site("sd:edge:1", {"data_rights_holder": ["H1"]})], ALL_DEPS, site_table=True)
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    d = "data_rights_holder"
+    assert code == 1
+    assert sorted(listed(so)) == sorted([
+        ("asset_declaration", "A1", d, "no_value"),
+        ("site_declaration", "sd:edge:1", d, "cannot_state"),
+        ("file_assets_row", URN_FILE, d, "cannot_state"),
+        ("file_default", "file-default", d, "cannot_state"),
+        ("sidecar", f"edge-1/override/{URN_A}", d, "cannot_state"),
+        ("sidecar", "edge-1/rule/0", d, "cannot_state"),
+        ("sim_defaults", "edge:edge-1", d, "cannot_state"),
+        ("sim_defaults", "site:site-a", d, "cannot_state"),
+    ])
+    r = result_json(out)
+    assert {s: v["state"] for s, v in r["sources"].items()} == {s: "read" for s in cd.SOURCES}
+    assert r["not_stated"] and len(r["not_stated"]) == 8
+
+
+def test_owner_and_date_are_printed_where_the_source_has_them(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")], ALL_DEPS)
+    _, _, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    lines = {tuple(l.split("\t")[:2]): l.split("\t")[4:] for l in so.splitlines() if l.count("\t") == 5}
+    assert lines[("asset_declaration", "A1")] == ["owner-1", "2026-02-01 00:00:00+00"]
+    assert lines[("file_assets_row", URN_FILE)] == ["owner-1", "2026-01-01T00:00:00Z"]
+    assert lines[("file_default", "file-default")] == ["-", "-"]
+
+
+def test_a_tier_without_a_source_says_not_at_this_tier_from_the_deployments(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")], [ingest_dep()], site_table=False)
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    st = {s: v["state"] for s, v in result_json(out)["sources"].items()}
+    assert st == {"asset_declaration": "read", "site_declaration": "absent table",
+                  "file_assets_row": "not at this tier", "file_default": "not at this tier",
+                  "sidecar": "read", "sim_defaults": "not at this tier"}
+    assert not any(c for c in fake.calls if "cat" in c)
+
+
+def test_a_source_a_deployment_holds_but_cannot_be_read_is_a_refusal_not_not_at_this_tier(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")], [MAPPER_DEP], files={})
+    code, out, _, err = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 3 and "REFUSED" in err and "releasability" in err
+    assert not out.exists()
+
+
+# --- A7.2: [] is stated; absent and NULL are no_value ---------------------------
+
+def _dim(pol_path, name="data_rights_holder"):
+    policy, _ = cd.lpf.load_policy_file(pol_path)
+    return next(d for d in policy.declaration.dimensions if d.name == name)
+
+
+def test_empty_list_is_stated_and_absent_or_null_is_no_value(pol):
+    d = _dim(pol)
+    assert cd.judge_dimension(d, {"data_rights_holder": []}) == "stated"
+    assert cd.judge_dimension(d, {"data_rights_holder": ["H1", "H2"]}) == "stated"
+    assert cd.judge_dimension(d, {}) == "no_value"
+    assert cd.judge_dimension(d, None) == "no_value"
+    assert cd.judge_dimension(d, {"data_rights_holder": None}) == "no_value"
+
+
+def test_a_run_with_every_declaration_stated_exits_0(tmp_path, pol, capsys):
+    fake = Fake([asset("A1", {"data_rights_holder": []}), asset("A2", {"data_rights_holder": ["H1"]})])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 0 and listed(so) == []
+    assert result_json(out)["not_stated"] == []
+
+
+def test_a_null_dims_and_an_absent_key_are_listed_as_no_value(tmp_path, pol2, capsys):
+    fake = Fake([asset("A1"), asset("A2", {"clearance": "L1"}), asset("A3", {})])
+    code, _, so, _ = go(tmp_path, pol2, fake, capsys=capsys)
+    got = set(listed(so))
+    assert code == 1
+    assert ("asset_declaration", "A1", "data_rights_holder", "no_value") in got
+    assert ("asset_declaration", "A1", "clearance", "no_value") in got
+    assert ("asset_declaration", "A2", "data_rights_holder", "no_value") in got
+    assert ("asset_declaration", "A2", "clearance", "no_value") not in got
+    assert ("asset_declaration", "A3", "clearance", "no_value") in got
+
+
+# --- A7.3: out of vocabulary, wrong shape, undeclared key -----------------------
+
+def test_out_of_vocabulary_malformed_and_undeclared_key_each_have_their_own_verdict(tmp_path, pol2, capsys):
+    ok_c = {"clearance": "L1"}
+    fake = Fake([
+        asset("oov", {"data_rights_holder": ["H9"], **ok_c}),
+        asset("shape", {"data_rights_holder": "H1", **ok_c}),
+        asset("shape_h", {"data_rights_holder": [], "clearance": ["L1"]}),
+        asset("oov_h", {"data_rights_holder": [], "clearance": "L9"}),
+        asset("undecl", {"data_rights_holder": [], "colour": ["x"], **ok_c}),
+        asset("nation_in_dims", {"data_rights_holder": [], "nation": {"author": "x"}, **ok_c}),
+        asset("good", {"data_rights_holder": ["H2"], **ok_c}),
+    ])
+    code, out, so, _ = go(tmp_path, pol2, fake, capsys=capsys)
+    assert code == 1
+    assert sorted(listed(so)) == sorted([
+        ("asset_declaration", "oov", "data_rights_holder", "out_of_vocabulary"),
+        ("asset_declaration", "shape", "data_rights_holder", "malformed"),
+        ("asset_declaration", "shape_h", "clearance", "malformed"),
+        ("asset_declaration", "oov_h", "clearance", "out_of_vocabulary"),
+        ("asset_declaration", "undecl", "colour", "undeclared_key"),
+        ("asset_declaration", "nation_in_dims", "nation", "undeclared_key"),
+    ])
+    assert result_json(out)["counts_by_verdict"]["undeclared_key"] == 2
+
+
+def test_a_nation_only_policy_has_nothing_to_check_but_undeclared_keys_still_count(tmp_path, pol_nation_only, capsys):
+    ok = Fake([asset("A1"), asset("A2", {})], ALL_DEPS)
+    code, out, so, _ = go(tmp_path, pol_nation_only, ok, capsys=capsys)
+    assert code == 0 and "nothing to check" in so and listed(so) == []
+    assert (out / "census.json").exists() and (out / "census.md").exists()
+    assert result_json(out)["dimensions_checked"] == []
+    bad = Fake([asset("A1", {"colour": ["x"]})])
+    code, _, so, _ = go(tmp_path / "again", pol_nation_only, bad, capsys=capsys) if (tmp_path / "again").mkdir() is None else (0,)
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "colour", "undeclared_key")]
+
+
+# --- A7.4: a site declaration needs the flag ------------------------------------
+
+def test_a_site_declaration_stating_the_value_is_cannot_state_without_the_flag_and_stated_with_it(tmp_path, pol, capsys):
+    rows = [site("sd:edge:1", {"data_rights_holder": ["H1"]}), site("sd:edge:2", {"data_rights_holder": []})]
+    code, out, so, _ = go(tmp_path / "a", pol, Fake(rows, site_table=True), capsys=capsys) \
+        if (tmp_path / "a").mkdir() is None else (0,)
+    assert code == 1
+    assert sorted(listed(so)) == [("site_declaration", "sd:edge:1", "data_rights_holder", "cannot_state"),
+                                  ("site_declaration", "sd:edge:2", "data_rights_holder", "cannot_state")]
+    assert result_json(out)["site_dims_read"] is False
+    (tmp_path / "b").mkdir()
+    code, out, so, _ = go(tmp_path / "b", pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 0 and listed(so) == []
+    assert result_json(out)["site_dims_read"] is True
+
+
+def test_without_the_flag_the_site_dims_are_not_even_selected():
+    assert "dims" not in cd.census_sql(True, False).split("FROM site_declaration")[0].split("'site'")[1]
+    assert "records" not in cd.census_sql(True, False)
+    assert "coalesce(dims::text" in cd.census_sql(True, True).split("'site'")[1]
+    assert "array_to_string(records" in cd.census_sql(True, True).split("'site'")[1]
+
+
+@pytest.mark.parametrize("records", ["logistics", "spares", "logistics,spares"])
+@pytest.mark.parametrize("kind", ["site", "rule"])
+def test_a_declaration_for_logistics_or_spares_only_is_listed_as_dims_not_carried(
+        tmp_path, pol, capsys, records, kind):
+    rows = [asset("a1", {"data_rights_holder": ["H1"]}), site("sd:l", None, kind=kind, records=records)]
+    code, out, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 1  # listed, not skipped: whether this alone may exit 0 is not decided
+    assert listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "dims_not_carried")]
+    r = result_json(out)
+    assert r["counts_by_verdict"] == {"dims_not_carried": 1, "stated": 1}
+    assert r["sources"]["site_declaration"]["declarations"] == 1
+
+
+def test_dims_not_carried_is_the_verdict_whatever_the_row_holds_and_an_undeclared_key_still_shows(
+        tmp_path, pol, capsys):
+    rows = [site("sd:1", {"data_rights_holder": ["H1"], "colour": ["x"]}, records="spares")]
+    code, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 1 and sorted(listed(so)) == [
+        ("site_declaration", "sd:1", "colour", "undeclared_key"),
+        ("site_declaration", "sd:1", "data_rights_holder", "dims_not_carried")]
+
+
+def test_one_entity_record_beside_the_others_is_judged_by_its_dims(tmp_path, pol, capsys):
+    rows = [site("sd:1", None, records="entity,logistics"),
+            site("sd:2", {"data_rights_holder": []}, records="logistics,entity")]
+    _, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert listed(so) == [("site_declaration", "sd:1", "data_rights_holder", "no_value")]
+
+
+def test_without_the_flag_a_logistics_declaration_stays_cannot_state(tmp_path, pol, capsys):
+    # the records are not selected without the flag, so the column may be absent
+    rows = [site("sd:l", None, records="")]
+    code, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True, records_col=False), capsys=capsys)
+    assert code == 1 and listed(so) == [("site_declaration", "sd:l", "data_rights_holder", "cannot_state")]
+
+
+def test_with_the_flag_a_site_declaration_is_judged_like_an_asset_declaration(tmp_path, pol, capsys):
+    rows = [site("s1", None), site("s2", {"data_rights_holder": ["H9"]}), site("s3", {"colour": ["x"]})]
+    code, _, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert code == 1
+    assert sorted(listed(so)) == sorted([
+        ("site_declaration", "s1", "data_rights_holder", "no_value"),
+        ("site_declaration", "s2", "data_rights_holder", "out_of_vocabulary"),
+        ("site_declaration", "s3", "data_rights_holder", "no_value"),
+        ("site_declaration", "s3", "colour", "undeclared_key")])
+
+
+# --- A7.5: withdrawn and exemption are not listed -------------------------------
+
+def test_a_withdrawn_site_declaration_and_an_exemption_are_not_listed(tmp_path, pol, capsys):
+    rows = [site("sd:w", None, status="withdrawn"), site("sd:e", None, kind="exemption"),
+            site("sd:ew", None, kind="exemption", status="withdrawn"), site("sd:r", None, kind="rule")]
+    code, out, so, _ = go(tmp_path, pol, Fake(rows, site_table=True), "--site-dims-read", capsys=capsys)
+    assert listed(so) == [("site_declaration", "sd:r", "data_rights_holder", "no_value")]
+    assert result_json(out)["notes"]["site_declarations_left_out"] == {"exemption": 1, "withdrawn": 2}
+
+
+def test_an_exempt_sidecar_override_is_not_listed(tmp_path, pol, capsys):
+    _, out, so, _ = go(tmp_path, pol, Fake([], [ingest_dep()]), capsys=capsys)
+    assert all(URN_EX not in l for l in so.splitlines())
+    assert result_json(out)["notes"]["exempt_overrides_left_out"] == 1
+
+
+# --- A7.6: each refusal exits 3 and writes no census file ----------------------
+
+def _refused(tmp_path, policy, fake, capsys, *flags, needle):
+    code, out, _, err = go(tmp_path, policy, fake, *flags, capsys=capsys)
+    assert code == 3, err
+    assert "REFUSED" in err and needle in err
+    assert not out.exists()
+    return fake
+
+
+def test_a_policy_file_the_loader_refuses_is_exit_3_before_the_guard(tmp_path, capsys):
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    fake = Fake(guard_rc=78)
+    _refused(tmp_path, bad, fake, capsys, needle="policy file")
+    assert fake.calls == []
+
+
+def test_a_missing_policy_file_is_exit_3(tmp_path, capsys):
+    _refused(tmp_path, tmp_path / "none.json", Fake(), capsys, needle="policy file")
+
+
+def test_the_guard_runs_before_any_read_and_exit_78_halts(tmp_path, pol, capsys):
+    fake = Fake(guard_rc=78)
+    with pytest.raises(SystemExit) as e:
+        go(tmp_path, pol, fake, capsys=capsys)
+    assert e.value.code == 78
+    out = tmp_path / "out"
+    assert not out.exists() and [c[0] for c in fake.calls] == ["bash"]
+
+
+def test_asset_declaration_dims_absent_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake([asset("A1")], asset_dims_col=False), capsys, needle="asset_declaration.dims")
+
+
+def test_site_dims_read_with_no_site_dims_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake([asset("A1")], site_table=False), capsys, "--site-dims-read",
+             needle="site_declaration.dims")
+    (tmp_path / "x").mkdir()
+    _refused(tmp_path / "x", pol, Fake([asset("A1")], site_table=True, site_dims_col=False), capsys,
+             "--site-dims-read", needle="site_declaration.dims")
+
+
+@pytest.mark.parametrize("fail,needle", [
+    ("get:deployments", "deployments"),
+    ("get:pods", "pods"),
+    ("cat", "cat /ontology/releasability.yaml"),
+    ("psql", "psql"),
+])
+def test_a_source_that_cannot_be_read_is_exit_3_never_an_empty_list(tmp_path, pol, capsys, fail, needle):
+    _refused(tmp_path, pol, Fake([asset("A1")], ALL_DEPS, fail=fail), capsys, needle=needle)
+
+
+def test_a_store_result_with_no_end_row_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake(psql_out=""), capsys, needle="did not end as expected")
+    (tmp_path / "x").mkdir()
+    _refused(tmp_path / "x", pol, Fake(psql_out="COMMIT\n"), capsys, needle="store shape")
+
+
+def test_an_env_var_that_is_not_inline_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake([asset("A1")], [ingest_dep(value_from=True)]), capsys,
+             needle="DIS_NATION_RULES is not inline")
+
+
+@pytest.mark.parametrize("files,needle", [
+    ({"/ontology/releasability.yaml": "[1, 2]", "/cfg/sim.yaml": "{}"}, "not a mapping"),
+    ({"/ontology/releasability.yaml": json.dumps({"assets": [1]}), "/cfg/sim.yaml": "{}"}, "assets is not a mapping"),
+    ({"/ontology/releasability.yaml": "{}", "/cfg/sim.yaml": "{}"}, None),
+])
+def test_a_legacy_file_that_parses_wrong_is_exit_3(tmp_path, pol, capsys, files, needle):
+    fake = Fake([asset("A1")], [MAPPER_DEP], files=files)
+    if needle is None:
+        code, out, _, _ = go(tmp_path, pol, fake, capsys=capsys)
+        assert code == 1 and out.exists()
+    else:
+        _refused(tmp_path, pol, fake, capsys, needle=needle)
+
+
+def test_rules_that_are_not_json_or_two_different_rule_sets_are_exit_3(tmp_path, pol, capsys):
+    bad = dep("ingest", [{"name": "s", "env": [{"name": "OPENDDIL_EDGE_ID", "value": "e"},
+                                               {"name": "DIS_NATION_RULES", "value": "{nope"}]}])
+    _refused(tmp_path, pol, Fake([], [bad]), capsys, needle="DIS_NATION_RULES is not JSON")
+    (tmp_path / "x").mkdir()
+    two = [ingest_dep({"rules": []}), dep("ingest-b", [{"name": "s", "env": [
+        {"name": "OPENDDIL_EDGE_ID", "value": "edge-1"}, {"name": "DIS_NATION_RULES", "value": "{}"}]}])]
+    _refused(tmp_path / "x", pol, Fake([], two), capsys, needle="two different DIS_NATION_RULES")
+
+
+def test_site_declaration_row_outside_the_design_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake([site("s", None, kind="other")], site_table=True), capsys, needle="site_declaration")
+
+
+@pytest.mark.parametrize("records", ["", "parts", "logistics,parts"])
+def test_with_the_flag_records_outside_the_design_are_exit_3(tmp_path, pol, capsys, records):
+    _refused(tmp_path, pol, Fake([site("s", None, records=records)], site_table=True), capsys,
+             "--site-dims-read", needle="record")
+
+
+def test_with_the_flag_a_site_table_with_no_records_column_is_exit_3(tmp_path, pol, capsys):
+    _refused(tmp_path, pol, Fake([], site_table=True, records_col=False), capsys,
+             "--site-dims-read", needle="records")
+
+
+@pytest.mark.parametrize("flags", [[], ["--policy", "p"], ["--out", "o"]])
+def test_argument_errors_exit_2_and_run_nothing(tmp_path, flags):
+    fake = Fake()
+    with pytest.raises(SystemExit) as e:
+        cd.main(flags + ["--helm-dir", str(_helm(tmp_path))] + ARGS, run=fake)
+    assert e.value.code == 2 and fake.calls == []
+
+
+def test_the_context_flag_must_match_the_asserted_context(tmp_path, pol, capsys):
+    fake = Fake([asset("A1")])
+    out = tmp_path / "out"
+    code = cd.main(["--policy", str(pol), "--helm-dir", str(_helm(tmp_path)), *ARGS, "--out", str(out),
+                    "--context", "ctx-b"], run=fake)
+    assert code == 3 and not out.exists()
+    assert not [c for c in fake.calls if c[0] == "kubectl"]
+
+
+# --- read-only: how it is shown --------------------------------------------------
+
+def test_the_wrapper_is_one_read_only_repeatable_read_transaction():
+    assert cd.wrap_read_only("SELECT 1") == \
+        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT 1; COMMIT;"
+    assert "READ ONLY" in cd.RO_BEGIN and "REPEATABLE READ" in cd.RO_BEGIN
+    assert cd.read_only("SELECT 1;") == cd.wrap_read_only("SELECT 1")
+
+
+@pytest.mark.parametrize("sql", ["INSERT INTO t VALUES (1)", "SELECT 1; DELETE FROM t", "UPDATE t SET a = 1",
+                                 "WITH x AS (DELETE FROM t RETURNING 1) SELECT 1", "CREATE TABLE t (a int)"])
+def test_read_only_takes_a_single_select_only(sql):
+    with pytest.raises(cd.Refusal):
+        cd.read_only(sql)
+
+
+def test_every_store_read_runs_inside_the_wrapper_and_counts_are_their_own_transactions(tmp_path, pol, capsys):
+    fake = Fake([asset("A1"), site("s1", None)], ALL_DEPS, site_table=True)
+    go(tmp_path, pol, fake, "--site-dims-read", capsys=capsys)
+    psql = [c for c in fake.calls if "psql" in c]
+    assert psql
+    for c in psql:
+        assert c.count("-c") == 1
+        assert c[-1].startswith(cd.RO_BEGIN + " ") and c[-1].endswith(" COMMIT;")
+        assert c[-1].count("BEGIN") == 1 and c[-1].count("COMMIT") == 1
+        assert not re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|COPY)\b", c[-1])
+    kinds = ["count" if "'count'" in c[-1] else "census" if "'asset'" in c[-1] else "shape" for c in psql]
+    assert kinds == ["shape", "count", "count", "census", "count", "count"]
+    assert kinds.count("census") == 1
+    assert "FROM asset_declaration" in psql[3][-1] and "FROM site_declaration" in psql[3][-1]
+
+
+def test_a_row_count_that_changed_is_printed_and_does_not_fail_the_run(tmp_path, pol, capsys):
+    fake = Fake([asset("A1", {"data_rights_holder": []})], drift=2)
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 0
+    assert "row count changed during the read: asset_declaration 1 -> 3" in so
+    r = result_json(out)
+    assert r["row_counts"] == {"before": {"asset_declaration": 1}, "after": {"asset_declaration": 3},
+                               "changed": ["asset_declaration"]}
+
+
+# --- kubectl: only get and exec ---------------------------------------------------
+
+BASE = ["kubectl", "--context", "ctx-a", "-n", "ns-a"]
+GOOD_SQL = cd.wrap_read_only("SELECT 1")
+PSQL = ["pod-0", "--", "psql", "-q", "-U", "u", "-d", "d", "-v", "ON_ERROR_STOP=1", "-tA", "-F", "\t",
+        "-c", GOOD_SQL]
+
+
+@pytest.mark.parametrize("verb", ["delete", "apply", "patch", "create", "edit", "logs", "cp", "rollout",
+                                  "scale", "port-forward", "replace", "label", "annotate", "run", "describe"])
+def test_no_verb_but_get_and_exec(verb):
+    with pytest.raises(cd.Refusal):
+        cd.kubectl_argv(BASE, verb, ["deployments", "-o", "json"])
+
+
+@pytest.mark.parametrize("rest", [["secrets", "-o", "json"], ["configmaps", "-o", "json"],
+                                  ["deployments", "-o", "yaml"], ["deployments"],
+                                  ["deployments", "-o", "json", "--all-namespaces"]])
+def test_get_reads_only_deployments_and_pods_as_json(rest):
+    with pytest.raises(cd.Refusal):
+        cd.kubectl_argv(BASE, "get", rest)
+
+
+@pytest.mark.parametrize("rest", [
+    ["pod-0", "--", "sh", "-c", "id"],
+    ["pod-0", "--", "cat"],
+    ["pod-0", "--", "cat", "relative/path"],
+    ["pod-0", "--", "cat", "/a", "/b"],
+    ["pod-0", "--", "cat", "/ontology/../etc/x"],
+    ["pod-0", "--", "cat", "/var/run/secrets/kubernetes.io/serviceaccount/token"],
+    ["pod-0", "--", "psql", "-c", "SELECT 1"],
+    ["pod-0", "psql"],
+    ["pod-0", "--"],
+    ["pod-0", "-it", "--", "cat", "/a"],
+    PSQL[:-1] + ["INSERT INTO t VALUES (1)"],
+    PSQL[:-1] + ["SELECT 1; COMMIT;"],
+    PSQL[:-3] + ["-c", "SET x = 1", "-c", GOOD_SQL],
+    PSQL[:3] + ["-X"] + PSQL[3:],
+])
+def test_exec_runs_only_psql_in_the_wrapper_or_a_plain_cat(rest):
+    with pytest.raises(cd.Refusal):
+        cd.kubectl_argv(BASE, "exec", rest)
+
+
+def test_the_allowed_argv_pass_unchanged():
+    assert cd.kubectl_argv(BASE, "get", ["pods", "-o", "json"]) == BASE + ["get", "pods", "-o", "json"]
+    assert cd.kubectl_argv(BASE, "exec", PSQL) == BASE + ["exec", "pod-0", "--", "timeout", "120"] + PSQL[2:]
+    cat = ["pod-0", "-c", "c", "--", "cat", "/ontology/releasability.yaml"]
+    assert cd.kubectl_argv(BASE, "exec", cat) == BASE + ["exec", "pod-0", "-c", "c", "--", "timeout", "120"] + cat[4:]
+
+
+def test_every_kubectl_call_a_full_run_makes_went_through_that_function(tmp_path, pol, capsys):
+    fake = Fake([asset("A1"), site("s1")], ALL_DEPS, site_table=True)
+    go(tmp_path, pol, fake, "--site-dims-read", capsys=capsys)
+    k = [c for c in fake.calls if c[0] == "kubectl"]
+    assert k and all(c[:5] == BASE for c in k)
+    for c in k:
+        assert c[5] in ("get", "exec")
+        if c[5] == "get":
+            assert c[6:] in (["deployments", "-o", "json"], ["pods", "-o", "json"])
+        else:
+            assert ("cat" in c) != ("psql" in c)
+    assert not any("secret" in " ".join(c).lower() for c in k)
+
+
+def test_the_script_has_no_other_subprocess_path_to_kubectl():
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert text.count('"kubectl"') == 0  # bf.Kube's base names it, once
+    assert len(re.findall(r"\bsubprocess\.run\(", text)) == 0
+    assert len(re.findall(r"self\.run\(", text)) == 1
+
+
+# --- no value is printed ---------------------------------------------------------
+
+def test_nothing_with_a_nation_or_vocabulary_value_is_printed_or_written(tmp_path, pol2, capsys):
+    rows = [asset("A1", {"data_rights_holder": ["H9"], "clearance": "L9"}),
+            asset("A2", {"data_rights_holder": "H1", "clearance": ["L1"], "colour": ["H2"]}),
+            asset("A3", {"data_rights_holder": ["H1"], "clearance": "L1"}),
+            site("s1", {"data_rights_holder": ["H1", "H2"], "clearance": "L2"})]
+    fake = Fake(rows, ALL_DEPS, site_table=True)
+    code, out, so, err = go(tmp_path, pol2, fake, "--site-dims-read", capsys=capsys)
+    assert code == 1
+    text = so + err + (out / "census.json").read_text(encoding="utf-8") + (out / "census.md").read_text(encoding="utf-8")
+    for v in SECRET_VALUES:
+        assert v not in text, v
+    assert "holder" not in text.replace("data_rights_holder", "")
+
+
+def test_unsafe_key_names_and_control_characters_are_not_echoed(tmp_path, pol, capsys):
+    rows = [asset("A1", {"Not A Name\x1bATL": ["x"]}, by="who\x1b[31mATL")]
+    code, out, so, _ = go(tmp_path, pol, Fake(rows), capsys=capsys)
+    assert ("asset_declaration", "A1", "<invalid-name>", "undeclared_key") in listed(so)
+    assert all(len(l.split("\t")) in (6, 4, 5) for l in so.splitlines() if l)
+
+
+def test_the_two_files_hold_the_policy_the_flag_the_counts_and_the_list(tmp_path, pol, capsys):
+    fake = Fake([asset("A1"), asset("A2", {"data_rights_holder": []})], [MAPPER_DEP])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    r = result_json(out)
+    raw = (out / "census.json").read_text(encoding="utf-8")
+    import hashlib
+    assert r["policy_id"] == "urn:oid:1.3.6.1.4.1.32473.2"
+    assert r["policy_sha256"] == hashlib.sha256(pol.read_bytes()).hexdigest()
+    assert r["site_dims_read"] is False
+    assert r["sources"]["asset_declaration"] == {"declarations": 2, "state": "read",
+                                                 "verdicts": {"no_value": 1, "stated": 1}}
+    assert r["row_counts"]["before"] == r["row_counts"]["after"] == {"asset_declaration": 2}
+    assert json.loads(raw) == r and raw == json.dumps(r, indent=2, sort_keys=True) + "\n"
+    md = (out / "census.md").read_text(encoding="utf-8")
+    assert md.index("## Counts") < md.index("## Not stated") and "A1" in md
+    assert not list(out.glob("*.tmp"))
+    assert b"\r" not in (out / "census.json").read_bytes() + (out / "census.md").read_bytes()
+
+
+# --- nothing runs this on its own; the file itself --------------------------------
+
+def test_nothing_that_runs_on_its_own_names_the_script():
+    places = [REPO_ROOT / d for d in ("schema", "helm", "electric", ".github")]
+    places.append(REPO_ROOT / "docker-compose.yml")
+    assert (REPO_ROOT / "schema").is_dir()
+    seen = 0
+    for p in places:
+        files = [p] if p.is_file() else (sorted(x for x in p.rglob("*") if x.is_file()) if p.is_dir() else [])
+        for f in files:
+            seen += 1
+            assert "census_label_dims" not in f.read_bytes().decode("utf-8", "replace"), str(f)
+    assert seen > 0
+
+
+def test_docstring_and_line_endings():
+    doc = " ".join(SCRIPT.read_text(encoding="utf-8").split())
+    for phrase in ("READ ONLY", "never an empty list", "EXIT CODES", "not at this tier", "--site-dims-read"):
+        assert phrase in doc, phrase
+    assert b"\r" not in SCRIPT.read_bytes()
+    assert b"\r" not in Path(__file__).read_bytes()
+
+
+# ---------------------------------------------------------------------------
+# Postgres
+# ---------------------------------------------------------------------------
+
+@requires_pg
+def test_pg_a_write_through_the_scripts_own_wrapper_is_refused_by_the_server():
+    """The wrapper runs alone, as its own psql call (the chain's own BEGIN would
+    swallow a nested one). CREATE TABLE is refused before it can leave a table."""
+    dsn = __import__("os").environ["OPENDDIL_TEST_PG_DSN"]
+    probe = "census_ro_probe"
+    for stmt in (f"CREATE TABLE {probe} (a int)",
+                 f"CREATE TABLE {probe} AS SELECT 1 AS a"):
+        proc = lbv._run_psql("\\set ON_ERROR_STOP 1\n" + cd.wrap_read_only(stmt) + "\n")
+        assert proc.returncode != 0, stmt
+        assert "read-only transaction" in proc.stderr, proc.stderr
+    gone = lbv._run_psql(f"SELECT to_regclass('{probe}') IS NULL;")
+    assert gone.stdout.strip() == "t"
+    # and the same text, sent the way the script sends it (one -c), reads fine
+    ok = subprocess.run(["psql", "-X", "-q", "-tA", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", dsn, "-c",
+                         cd.read_only("SELECT 'count', 1::text, '' UNION ALL SELECT 'end', '', ''")],
+                        capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert ok.returncode == 0, ok.stderr
+    assert cd.parse_rows(ok.stdout, 3, "probe") == [["count", "1", ""]]
+
+
+@requires_pg
+def test_pg_the_wrapper_with_an_insert_is_refused_in_a_table_that_exists():
+    """An INSERT into a table that exists, in a psql call of its own: the table
+    is made, written through the wrapper (refused), and dropped in one rolled
+    back transaction that does not use the wrapper."""
+    script = ("\\set ON_ERROR_STOP 1\n"
+              "BEGIN;\nCREATE TABLE census_ro_probe2 (a int);\nCOMMIT;\n")
+    drop = "DROP TABLE IF EXISTS census_ro_probe2;\n"
+    try:
+        assert lbv._run_psql(script).returncode == 0
+        proc = lbv._run_psql("\\set ON_ERROR_STOP 1\n"
+                             + cd.wrap_read_only("INSERT INTO census_ro_probe2 VALUES (1)") + "\n")
+        assert proc.returncode != 0 and "read-only transaction" in proc.stderr
+        rows = lbv._run_psql("SELECT count(*) FROM census_ro_probe2;")
+        assert rows.stdout.strip() == "0"
+    finally:
+        lbv._run_psql(drop)
+
+
+SITE_TABLE = """
+CREATE TABLE site_declaration (
+  declaration_id text PRIMARY KEY,
+  kind text NOT NULL CHECK (kind IN ('site','rule','exemption')),
+  scope_kind text CHECK (scope_kind IN ('edge','tier','logistics-site')),
+  scope_id text,
+  records text[] CHECK (records <@ ARRAY['entity','logistics','spares']),
+  match jsonb,
+  asset_id text,
+  originator_nation text,
+  releasable_to text[],
+  declared_by text NOT NULL,
+  declared_at timestamptz NOT NULL,
+  declared_role text NOT NULL,
+  reason text NOT NULL,
+  status text NOT NULL CHECK (status IN ('active','withdrawn')),
+  supersedes text,
+  edge_id text NOT NULL,
+  region_id text,
+  owning_tier text NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  dims jsonb,
+  declared_under text,
+  CHECK (dims IS NULL OR (jsonb_typeof(dims) = 'object' AND NOT dims ? 'nation')),
+  CHECK (kind <> 'exemption' OR (dims IS NULL AND declared_under IS NULL)),
+  CHECK (dims IS NULL OR declared_under IS NOT NULL),
+  CHECK (kind <> 'rule' OR match IS NOT NULL),
+  CHECK (kind <> 'exemption' OR (asset_id IS NOT NULL AND originator_nation IS NULL)),
+  CHECK (kind = 'exemption' OR (scope_kind IS NOT NULL AND originator_nation IS NOT NULL
+                                 AND cardinality(records) > 0))
+);
+"""
+
+
+def _asset_row(id_: str, dims: dict | None) -> str:
+    cols = "dims, declared_under" if dims is not None else "dims"
+    vals = (f"{lbv._jb(dims)}, 'example'" if dims is not None else "NULL")
+    return ("INSERT INTO asset_declaration (asset_id, unit, originator_nation, releasable_to, declared_by, "
+            f"declared_at, source, edge_id, owning_tier, {cols}) "
+            f"VALUES ({lbv._lit(id_)}, 'u', 'ATL', ARRAY['BDR']::text[], 'owner-1', now(), 'declare', 'e1', 'edge', {vals});")
+
+
+def _site_row(id_: str, kind="site", status="active", dims: dict | None = None, records="entity") -> str:
+    d = "NULL" if dims is None else lbv._jb(dims)
+    under = "NULL" if dims is None else "'example'"
+    if kind == "exemption":
+        return ("INSERT INTO site_declaration (declaration_id, kind, asset_id, declared_by, declared_at, "
+                "declared_role, reason, status, edge_id, owning_tier) "
+                f"VALUES ({lbv._lit(id_)}, 'exemption', 'x1', 'owner-2', now(), 'supervisor', 'r', "
+                f"{lbv._lit(status)}, 'e1', 'edge');")
+    return ("INSERT INTO site_declaration (declaration_id, kind, scope_kind, scope_id, records, match, "
+            "originator_nation, releasable_to, declared_by, declared_at, declared_role, reason, status, "
+            "edge_id, owning_tier, dims, declared_under) "
+            f"VALUES ({lbv._lit(id_)}, {lbv._lit(kind)}, 'edge', 'e1', string_to_array({lbv._lit(records)}, ','), "
+            f"{'NULL' if kind == 'site' else chr(39) + '{}' + chr(39) + '::jsonb'}, 'ATL', ARRAY[]::text[], "
+            f"'owner-2', now(), 'supervisor', 'r', {lbv._lit(status)}, 'e1', 'edge', {d}, {under});")
+
+
+PG_ASSETS = {
+    "pa_null": None,
+    "pa_empty_list": {"data_rights_holder": []},
+    "pa_holder": {"data_rights_holder": ["H1"]},
+    "pa_absent": {},
+    "pa_oov": {"data_rights_holder": ["H9"]},
+    "pa_shape": {"data_rights_holder": "H1"},
+    "pa_undeclared": {"data_rights_holder": [], "colour": ["x"]},
+}
+PG_SITES = [("ps_site", "site", "active", {"data_rights_holder": ["H1"]}),
+            ("ps_rule_empty", "rule", "active", {"data_rights_holder": []}),
+            ("ps_rule_none", "rule", "active", None),
+            ("ps_withdrawn", "site", "withdrawn", {"data_rights_holder": ["H1"]}),
+            ("ps_exempt", "exemption", "active", None),
+            ("ps_logistics", "site", "active", None, "logistics,spares"),
+            ("ps_both", "site", "active", None, "entity,logistics")]
+
+
+def _pg_setup() -> str:
+    lines = [SITE_TABLE]
+    lines += [_asset_row(i, d) for i, d in PG_ASSETS.items()]
+    lines += [_site_row(*r) for r in PG_SITES]
+    return "\n".join(lines)
+
+
+def _pg_query(select: str) -> str:
+    """The script's own SELECT, run over the real chain with the rows above,
+    printed the way psql -tA prints it (TAB-separated, NULL empty)."""
+    rows = lbv._run(_pg_setup() + "\n" + select.rstrip(";") + ";")
+    return "".join("\t".join([tag] + f) + "\n" for tag, fields in rows.items() for f in fields)
+
+
+@pytest.fixture(scope="module")
+def pg_reads():
+    cases = {"shape": cd.SHAPE_SQL, "count_asset": cd.count_sql("asset_declaration"),
+             "count_site": cd.count_sql("site_declaration"),
+             "census_flag": cd.census_sql(True, True), "census_noflag": cd.census_sql(True, False)}
+    return {k: _pg_query(v) for k, v in cases.items()}
+
+
+class _Stub:
+    """A store whose psql answers with what the real server printed."""
+
+    def __init__(self, reads):
+        self.reads = reads
+
+    def psql(self, sql, timeouts=False):
+        inner = sql[len(cd.RO_BEGIN) + 1:-len(" COMMIT;")].rstrip(";")
+        for key, text in self.reads.items():
+            expected = {"shape": cd.SHAPE_SQL, "count_asset": cd.count_sql("asset_declaration"),
+                        "count_site": cd.count_sql("site_declaration"),
+                        "census_flag": cd.census_sql(True, True),
+                        "census_noflag": cd.census_sql(True, False)}[key]
+            if inner == expected.rstrip(";"):
+                return text
+        raise AssertionError("an unexpected read: " + inner[:80])
+
+
+@requires_pg
+def test_pg_shape_and_counts_from_the_real_tables(pg_reads):
+    kube = _Stub(pg_reads)
+    assert cd.read_shape(kube, True) == {"site_table": True, "site_dims_column": True}
+    assert cd.read_counts(kube, ["asset_declaration", "site_declaration"]) == \
+        {"asset_declaration": len(PG_ASSETS), "site_declaration": len(PG_SITES)}
+
+
+def _judged(reads, key, policy, flag):
+    decls, excluded = cd.store_declarations(cd.parse_rows(reads[key], 8, "census"))
+    return {(j["source"], j["id"], j["dimension"]): j["verdict"] for j in cd.judge(decls, policy, flag)}, excluded
+
+
+@requires_pg
+def test_pg_real_rows_give_the_verdicts_of_checks_1_to_5(pg_reads, pol):
+    policy, _ = cd.lpf.load_policy_file(pol)
+    got, excluded = _judged(pg_reads, "census_flag", policy, True)
+    a, d = "asset_declaration", "data_rights_holder"
+    assert got[(a, "pa_null", d)] == "no_value"
+    assert got[(a, "pa_absent", d)] == "no_value"
+    assert got[(a, "pa_empty_list", d)] == "stated"
+    assert got[(a, "pa_holder", d)] == "stated"
+    assert got[(a, "pa_oov", d)] == "out_of_vocabulary"
+    assert got[(a, "pa_shape", d)] == "malformed"
+    assert got[(a, "pa_undeclared", "colour")] == "undeclared_key" and got[(a, "pa_undeclared", d)] == "stated"
+    s = "site_declaration"
+    assert got[(s, "ps_site", d)] == "stated" and got[(s, "ps_rule_empty", d)] == "stated"
+    assert got[(s, "ps_rule_none", d)] == "no_value"
+    assert got[(s, "ps_logistics", d)] == "dims_not_carried" and got[(s, "ps_both", d)] == "no_value"
+    assert not any(k[1] in ("ps_withdrawn", "ps_exempt") for k in got)
+    assert excluded == {"exemption": 1, "withdrawn": 1}
+    noflag, _ = _judged(pg_reads, "census_noflag", policy, False)
+    assert {v for k, v in noflag.items() if k[0] == s} == {"cannot_state"}
+    assert {k: v for k, v in noflag.items() if k[0] == a} == {k: v for k, v in got.items() if k[0] == a}
+
+
+@requires_pg
+def test_pg_a_site_row_with_no_dims_column_reads_without_the_flag(pg_reads):
+    # the no-flag census never names site_declaration.dims, so it reads on a table without it
+    assert "dims" not in cd.census_sql(True, False).split("'site'")[1].split("FROM")[0]
+
+
+class _PgRun(Fake):
+    """The fake cluster, with every psql call sent to a real server: the argv
+    the script built, after the pod, run here with the test's own connection."""
+
+    def __init__(self, dsn, deployments):
+        super().__init__((), deployments)
+        self.dsn, self.sqls = dsn, []
+
+    def _psql(self, sql):
+        self.sqls.append(sql)
+        return _psql_at(self.dsn, sql)
+
+
+def _psql_at(dsn, sql):
+    return subprocess.run(["psql", "-X", "-q", "-tA", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-d", dsn, "-c", sql],
+                          capture_output=True, text=True, encoding="utf-8", timeout=120)
+
+
+def _state_of_every_table(dsn) -> dict:
+    """{table: (row count, md5 of all rows)} for every table in the database."""
+    def one(sql):
+        p = _psql_at(dsn, sql)
+        assert p.returncode == 0, p.stderr
+        return p.stdout.strip()
+    names = one("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").split()
+    return {n: tuple(one(f'SELECT count(*), md5(coalesce(string_agg(t::text, chr(10) ORDER BY t::text), \'\')) '
+                         f'FROM "public"."{n}" AS t').split("\t")) for n in names}
+
+
+@requires_pg
+def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys):
+    """The whole script, over committed rows in a database of its own: the row
+    count and the content of every table are equal before and after."""
+    admin = __import__("os").environ["OPENDDIL_TEST_PG_DSN"]
+    name = "census_whole_script"
+    dsn = admin.rsplit("/", 1)[0] + "/" + name
+    assert _psql_at(admin, f"CREATE DATABASE {name}").returncode == 0
+    try:
+        sql = tmp_path / "setup.sql"
+        sql.write_bytes(("\set ON_ERROR_STOP 1\nBEGIN;\n" + lbv._chain(True, None) + "\n" + _pg_setup()
+                         + "\nCOMMIT;\n").encode("utf-8"))
+        p = subprocess.run(["psql", "-X", "-q", "-d", dsn, "-f", str(sql)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=180)
+        assert p.returncode == 0, p.stderr
+        before = _state_of_every_table(dsn)
+        assert before["asset_declaration"][0] == str(len(PG_ASSETS))
+        assert before["site_declaration"][0] == str(len(PG_SITES))
+        run = _PgRun(dsn, ALL_DEPS)
+        code, out, so, err = go(tmp_path, pol, run, "--site-dims-read", capsys=capsys)
+        assert code == 1, err
+        assert len(run.sqls) == 6 and all("READ ONLY" in s for s in run.sqls)
+        assert _state_of_every_table(dsn) == before
+        counts = {"asset_declaration": len(PG_ASSETS), "site_declaration": len(PG_SITES)}
+        assert result_json(out)["row_counts"] == {"before": counts, "after": counts, "changed": []}
+        assert ("asset_declaration", "pa_null", "data_rights_holder", "no_value") in listed(so)
+        assert ("site_declaration", "ps_rule_none", "data_rights_holder", "no_value") in listed(so)
+        assert ("site_declaration", "ps_logistics", "data_rights_holder", "dims_not_carried") in listed(so)
+    finally:
+        _psql_at(admin, f"DROP DATABASE IF EXISTS {name}")

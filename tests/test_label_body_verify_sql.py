@@ -72,10 +72,13 @@ def _strip_txn(path: Path) -> str:
     return "\n".join(x for x in lines if x not in ("BEGIN;", "COMMIT;"))
 
 
-def _chain(include_new: bool = True) -> str:
+def _chain(include_new: bool = True, upto: Path | None = None) -> str:
+    """Every migration; without this one and later ones; or up to and including `upto`."""
     files = sorted(MIGRATIONS.glob("*.sql"))
     if not include_new:
         files = [f for f in files if f.name < MIGRATION.name]
+    if upto is not None:
+        files = [f for f in files if f.name <= upto.name]
     return "\n".join(_strip_txn(f).rstrip("\n") for f in files)
 
 
@@ -105,7 +108,6 @@ DECLS = _load(LK2_VECTORS)["declarations"]
 
 def test_migration_sorts_after_the_compat_migration_and_is_in_atlas_sum():
     assert MIGRATION.name > PREVIOUS.name
-    assert max(p.name for p in MIGRATIONS.glob("*.sql")) == MIGRATION.name
     sum_lines = (MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 
@@ -254,11 +256,11 @@ $guard$;
 """
 
 
-def _run(body: str, include_new: bool = True) -> dict[str, list[list[str]]]:
+def _run(body: str, include_new: bool = True, upto: Path | None = None) -> dict[str, list[list[str]]]:
     """Run FRESH_GUARD, the chain, then `body`, all in one transaction that is
     rolled back. Returns {tag: [row fields after the tag, ...]}."""
     script = "\n".join([
-        "\\set ON_ERROR_STOP 1", "BEGIN;", FRESH_GUARD, _chain(include_new), "", body, "ROLLBACK;", "",
+        "\\set ON_ERROR_STOP 1", "BEGIN;", FRESH_GUARD, _chain(include_new, upto), "", body, "ROLLBACK;", "",
     ])
     proc = _run_psql(script)
     assert proc.returncode == 0, proc.stderr
@@ -285,12 +287,25 @@ def _refusals(tag: str) -> str:
     return "SELECT %s, table_name, reason, dimension, n FROM label_refusal ORDER BY 2, 3, 4;" % _lit(tag)
 
 
-def _policy(policy_id: str = POLICY_1, declaration: dict | None = None) -> str:
-    """Replace the singleton policy row (optionally with a declaration)."""
-    return ("DELETE FROM label_policy; "
-            "INSERT INTO label_policy (policy_id, declared_by, declared_at, declaration) "
-            "VALUES (%s, 'example', now(), %s);"
-            % (_lit(policy_id), _jb(declaration) if declaration is not None else "NULL"))
+def _held(declaration: dict, active: bool = False) -> str:
+    """A label_policy_held row (20261203000000). clock_timestamp(): now() is one
+    value for the whole transaction, and declared_at is in the primary key."""
+    return ("INSERT INTO label_policy_held (policy_id, declared_at, declaration, exports_4774, declared_by, "
+            "reason, active) VALUES (%s, clock_timestamp(), %s, false, 'example', 'test', %s);"
+            % (_lit(declaration["policy_id"]), _jb(declaration), "true" if active else "false"))
+
+
+def _policy(policy_id: str = POLICY_1, declaration: dict | None = None, held: bool = True) -> str:
+    """Replace the singleton policy row (optionally with a declaration, which is
+    then also held: the trigger reads it there). held=False is for the chain
+    before label_policy_held."""
+    sql = ("DELETE FROM label_policy; "
+           "INSERT INTO label_policy (policy_id, declared_by, declared_at, declaration) "
+           "VALUES (%s, 'example', now(), %s);"
+           % (_lit(policy_id), _jb(declaration) if declaration is not None else "NULL"))
+    if declaration is not None and held:
+        sql += "\n" + _held(declaration)
+    return sql
 
 
 def _policy_plain(policy_id: str = POLICY_1) -> str:
@@ -433,11 +448,12 @@ def test_every_keyed_lk2_vector_is_accepted_as_a_body_with_matching_columns():
 
 # 4. One test per refusal ----------------------------------------------------
 
-def _refusal_case(reason: str, dimension: str, write, setup: str = "", table: str = "inventory_items") -> None:
+def _refusal_case(reason: str, dimension: str, write, setup: str = "", table: str = "inventory_items",
+                  upto: Path | None = None) -> None:
     pk = _pk(table)
     lines = [setup, write("r1"), _row("one", table, pk, "r1"), _refusals("c1"),
              write("r2"), _row("two", table, pk, "r2"), _refusals("c2")]
-    rows = _run("\n".join(lines))
+    rows = _run("\n".join(lines), upto=upto)
     sentinel = "refused:" + reason
     assert rows["one"] == [["r1", sentinel, NULL_MARK]]
     assert rows["two"] == [["r2", sentinel, NULL_MARK]]
@@ -506,8 +522,9 @@ def test_refusal_dimension_undeclared_names_the_dimension():
 
 @requires_pg
 def test_refusal_label_body_absent_under_a_two_dimension_policy():
-    setup = _policy(POLICY_2, TWO_DIM_P2)
-    _refusal_case("label_body_absent", "", lambda i: _ins(i, "ATL", ["BDR"]), setup=setup)
+    # This migration's own behaviour; 20261203000000 stops raising it.
+    setup = _policy(POLICY_2, TWO_DIM_P2, held=False)
+    _refusal_case("label_body_absent", "", lambda i: _ins(i, "ATL", ["BDR"]), setup=setup, upto=MIGRATION)
 
 
 @requires_pg
@@ -630,11 +647,11 @@ def test_update_that_moves_nation_under_an_lk1_body_rekeys_from_the_columns_or_c
              % (_lit(POLICY_1), _lit(POLICY_1))),
         _tag("refusals_before", "(SELECT count(*) FROM label_refusal)"),
         # Two-dimension policy: the column path gives no key, and the absence is counted.
-        _policy(POLICY_2, TWO_DIM_P2),
+        _policy(POLICY_2, TWO_DIM_P2, held=False),
         move % _lit("ATL"),
         _row("two_dim", "inventory_items", "id", "n1"),
         _refusals("count"),
-    ]))
+    ]), upto=MIGRATION)
     assert rows["before"][0][1].startswith("lk1:")
     row = rows["nation_only"][0]
     assert [row[1], row[2]] == [rows["expect"][0][0], rows["expect"][0][1]]
@@ -680,11 +697,11 @@ def test_no_op_update_on_a_null_keyed_row_keys_it_or_counts_absent():
         _tag("refusals_before", "(SELECT count(*) FROM label_refusal)"),
         # z2 was written before any policy row too: under a two-dimension policy the
         # same no-op write gets NULL and is counted.
-        _policy(POLICY_2, TWO_DIM_P2),
+        _policy(POLICY_2, TWO_DIM_P2, held=False),
         noop % _lit("z2"),
         _row("absent", "inventory_items", "id", "z2"),
         _refusals("count"),
-    ]))
+    ]), upto=MIGRATION)
     assert rows["unkeyed"] == [["z1", NULL_MARK, NULL_MARK]]
     assert rows["keyed"][0][1] == rows["expect"][0][0] and rows["keyed"][0][1].startswith("lk1:")
     assert rows["refusals_before"] == [["0"]]

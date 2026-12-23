@@ -2941,6 +2941,80 @@ table "label_policy" {
 }
 
 # -----------------------------------------------------------------------------
+# label_policy_held -- the label policies this tier holds, one row per
+# declaration; the newest row of an id is current and at most one row is active
+# (DRAFT-DESIGN-first-dimension-slice section 5.2, migration 20261203000000).
+# -----------------------------------------------------------------------------
+table "label_policy_held" {
+  schema = schema.public
+
+  column "policy_id" {
+    type = text
+    null = false
+  }
+
+  column "declared_at" {
+    type = timestamptz
+    null = false
+  }
+
+  column "declaration" {
+    type = jsonb
+    null = false
+  }
+
+  column "policy_identifier" {
+    type = text
+    null = true
+  }
+
+  column "exports_4774" {
+    type = boolean
+    null = false
+  }
+
+  column "review_period" {
+    type = text
+    null = true
+  }
+
+  column "supersedes" {
+    type = text
+    null = true
+  }
+
+  column "declared_by" {
+    type = text
+    null = false
+  }
+
+  column "reason" {
+    type = text
+    null = false
+  }
+
+  column "active" {
+    type    = boolean
+    null    = false
+    default = false
+  }
+
+  primary_key {
+    columns = [column.policy_id, column.declared_at]
+  }
+
+  index "label_policy_held_one_active" {
+    unique  = true
+    columns = [column.active]
+    where   = "active"
+  }
+
+  check "label_policy_held_id_check" {
+    expr = "declaration ->> 'policy_id' IS NOT DISTINCT FROM policy_id"
+  }
+}
+
+# -----------------------------------------------------------------------------
 # label_registry -- one row per label key, the label body beside it
 # (DESIGN-2026-11-06 section 1.3). A cache: losing it costs a backfill.
 # -----------------------------------------------------------------------------
