@@ -28,6 +28,9 @@ ELECTRIFY = lbv.REPO_ROOT / "electric" / "electrify.sql"
 TABLE = "region_withheld_tally"
 COLUMNS = ["region_id", "rollup", "withheld_by_reason", "withheld_total", "observed_at", "updated_at"]
 TWO = {"no_label": 2, "class_key_unknown_dimension": 3}
+# The newest migration on the branch this one was built on. Migrations numbered
+# later are free to land after this one.
+NEWEST_BEFORE = "20261214000000_region_registry_label.sql"
 
 
 def _code() -> str:
@@ -104,12 +107,25 @@ def test_the_name_pattern_takes_and_refuses_the_expected_names():
         assert not re.fullmatch(pat, bad), bad
 
 
-def test_migration_sorts_after_every_other_migration_and_is_in_atlas_sum():
-    others = [f.name for f in lbv.MIGRATIONS.glob("*.sql") if f.name != MIGRATION.name]
-    assert others
-    assert all(MIGRATION.name > o for o in others)
+def _sorts_after_base(name, names, newest_before):
+    if newest_before not in names:
+        return False
+    return all(name > n for n in names if n <= newest_before)
+
+
+def test_migration_sorts_after_the_migrations_it_was_built_on_and_is_in_atlas_sum():
+    names = [f.name for f in lbv.MIGRATIONS.glob("*.sql")]
+    assert _sorts_after_base(MIGRATION.name, names, NEWEST_BEFORE)
     sum_lines = (lbv.MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
+
+
+def test_sorts_after_base_helper_with_made_up_lists():
+    base = ["20261101000000_a.sql", NEWEST_BEFORE]
+    name = "20261224000000_x.sql"
+    assert _sorts_after_base(name, base + [name, "20270101000000_later.sql"], NEWEST_BEFORE)
+    assert not _sorts_after_base("20261201000000_x.sql", base, NEWEST_BEFORE)
+    assert not _sorts_after_base(name, ["20261101000000_a.sql"], NEWEST_BEFORE)
 
 
 # --- postgres ----------------------------------------------------------------
