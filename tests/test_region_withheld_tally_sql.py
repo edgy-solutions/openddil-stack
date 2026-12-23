@@ -84,8 +84,30 @@ def test_schema_hcl_has_the_same_checks_as_the_migration():
     assert _hcl_checks() == _migration_checks()
 
 
-def test_migration_sorts_after_the_registry_label_migration_and_is_in_atlas_sum():
-    assert MIGRATION.name > "20261214000000_region_registry_label.sql"
+def _name_pattern() -> str:
+    m = re.search(r"k COLLATE \"C\" !~ '([^']*)'", _code())
+    assert m
+    return m.group(1)
+
+
+def test_the_name_pattern_is_one_letter_then_up_to_63_letters_digits_or_underscores():
+    assert _name_pattern() == "^[a-z][a-z0-9_]{0,63}$"
+
+
+def test_the_name_pattern_takes_and_refuses_the_expected_names():
+    """Stand-in for the database's own check, which the database tests make:
+    the pattern read from the migration is applied with Python's re.fullmatch."""
+    pat = _name_pattern()
+    for ok in ["a", "a1", "no_label", "a" + "b" * 63]:
+        assert re.fullmatch(pat, ok), ok
+    for bad in ["", "a" + "b" * 64, "1label", "_label", "No_Label", "no-label"]:
+        assert not re.fullmatch(pat, bad), bad
+
+
+def test_migration_sorts_after_every_other_migration_and_is_in_atlas_sum():
+    others = [f.name for f in lbv.MIGRATIONS.glob("*.sql") if f.name != MIGRATION.name]
+    assert others
+    assert all(MIGRATION.name > o for o in others)
     sum_lines = (lbv.MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 
@@ -264,9 +286,35 @@ def test_a_reason_name_that_ends_in_a_line_feed_is_refused():
 
 
 @requires_pg
-def test_a_reason_name_of_200_letters_is_stored():
-    rows = lbv._run("\n".join([_good(by=lbv._jb({"a" * 200: 1}), total=1), _count("n")]))
+def test_a_reason_name_of_64_characters_is_stored():
+    rows = lbv._run("\n".join([_good(by=lbv._jb({"a" + "b" * 63: 1}), total=1), _count("n")]))
     assert rows["n"] == [["1"]]
+
+
+@requires_pg
+def test_a_reason_name_of_65_characters_is_refused():
+    _bad_name("a" + "b" * 64)
+
+
+@requires_pg
+def test_a_reason_name_of_200_letters_is_refused():
+    _bad_name("a" * 200)
+
+
+@requires_pg
+def test_a_reason_name_that_begins_with_a_digit_is_refused():
+    _bad_name("1label")
+
+
+@requires_pg
+def test_a_reason_name_that_begins_with_an_underscore_is_refused():
+    _bad_name("_label")
+
+
+@requires_pg
+def test_a_map_with_one_good_and_one_bad_name_is_refused_whole_and_stores_no_row():
+    # _refused compares the row count before and after the attempt.
+    _refused(_good(by=lbv._jb({"no_label": 1, "No_Label": 1}), total=2), "23514", "region_withheld_tally_reason_name_check")
 
 
 @requires_pg
@@ -275,7 +323,11 @@ def test_the_names_function_directly():
     # jsonb_typeof(NULL) IS DISTINCT FROM 'object' is true, so it gives true.
     cases = [("'{}'::jsonb", "true"), ("'{\"a_1\":2}'::jsonb", "true"), ("'[]'::jsonb", "true"),
              ("'{\"\":1}'::jsonb", "false"), ("'{\"A\":1}'::jsonb", "false"),
-             ("NULL::jsonb", "true")]
+             ("NULL::jsonb", "true"),
+             ("jsonb_build_object('a' || repeat('b', 63), 1)", "true"),
+             ("jsonb_build_object('a' || repeat('b', 64), 1)", "false"),
+             ("'{\"1a\":1}'::jsonb", "false"),
+             ("'{\"no_label\":1,\"No_Label\":1}'::jsonb", "false")]
     body = "\n".join("SELECT 'f%d', region_withheld_tally_names_ok(%s)::text;" % (i, a) for i, (a, _) in enumerate(cases))
     rows = lbv._run(body)
     for i, (_, want) in enumerate(cases):

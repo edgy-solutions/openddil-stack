@@ -27,8 +27,8 @@
 -- JSON object of whole, non-negative numbers whose sum equals withheld_total;
 -- withheld_total is between 0 and 4294967295 (the message's counts are 32-bit
 -- unsigned, and every count is a part of the total, so this bounds each count
--- too); every reason name is lower-case letters, digits and underscores, with
--- no length set. A row that names no total or no time is refused (no default
+-- too); every reason name is one lower-case letter followed by up to 63
+-- lower-case letters, digits or underscores (64 characters at most). A row that names no total or no time is refused (no default
 -- on either).
 -- The writer keeps the rest: a reason name is a fixed word written in code
 -- and never built from data (the store checks the shape of a name, not where
@@ -81,22 +81,22 @@ $fn$;
 COMMENT ON FUNCTION "public"."region_withheld_tally_sum"(jsonb)
   IS 'Sum of a JSON object of whole, non-negative numbers (0 for {}); NULL when m is not an object or any value is not such a number. Keeps the withheld_total rule of region_withheld_tally.';
 
--- True when every key of a JSON object is lower-case letters, digits and
--- underscores (and so is not empty). It answers true for a value that is not an
+-- True when every key of a JSON object is one lower-case letter followed by up
+-- to 63 lower-case letters, digits or underscores (and so is not empty). It answers true for a value that is not an
 -- object on purpose: the total check is the one that refuses that, so each
--- constraint keeps one rule. The store checks the shape and no length; it
+-- constraint keeps one rule. The store checks the shape and the length; it
 -- cannot check that a name was not built from data, which stays with the writer
 -- and its tests.
 CREATE FUNCTION "public"."region_withheld_tally_names_ok"(m jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE AS $fn$
   SELECT CASE
     WHEN jsonb_typeof(m) IS DISTINCT FROM 'object' THEN true
-    ELSE NOT EXISTS (SELECT 1 FROM jsonb_object_keys(m) AS k WHERE k COLLATE "C" !~ '^[a-z0-9_]+$')
+    ELSE NOT EXISTS (SELECT 1 FROM jsonb_object_keys(m) AS k WHERE k COLLATE "C" !~ '^[a-z][a-z0-9_]{0,63}$')
   END
 $fn$;
 
 COMMENT ON FUNCTION "public"."region_withheld_tally_names_ok"(jsonb)
-  IS 'True when every key of a JSON object is one or more of a-z, 0-9 and underscore, or when m is not an object (the total check refuses that). Keeps the reason-name rule of region_withheld_tally.';
+  IS 'True when every key of a JSON object is one lower-case letter followed by up to 63 of a-z, 0-9 and underscore, or when m is not an object (the total check refuses that). Keeps the reason-name rule of region_withheld_tally.';
 
 CREATE TABLE "public"."region_withheld_tally" (
   "region_id" text NOT NULL,
@@ -124,7 +124,7 @@ COMMENT ON TABLE "public"."region_withheld_tally"
   IS 'Contributors a region rollup left out of every class row, counted by reason. One row per (region, rollup). Counts only: no asset id, label, nation, factor or severity. Meant for a rollup''s owner only; no rule here keeps that, so it is in no publication.';
 COMMENT ON COLUMN "public"."region_withheld_tally"."region_id" IS 'The region. Never empty; may hold any character, including "|".';
 COMMENT ON COLUMN "public"."region_withheld_tally"."rollup" IS 'The rollup: fleet_summary, top_factors or wear_trends.';
-COMMENT ON COLUMN "public"."region_withheld_tally"."withheld_by_reason" IS 'Reason name to count, whole numbers. A name is lower-case letters, digits and underscores, any length; the set of names is open.';
+COMMENT ON COLUMN "public"."region_withheld_tally"."withheld_by_reason" IS 'Reason name to count, whole numbers. A name is one lower-case letter followed by up to 63 lower-case letters, digits or underscores; the set of names is open.';
 COMMENT ON COLUMN "public"."region_withheld_tally"."withheld_total" IS 'The sum of withheld_by_reason, from 0 to 4294967295 (a count is 32-bit unsigned, and each count is a part of the total). Equality and width are CHECKs; no default.';
 COMMENT ON COLUMN "public"."region_withheld_tally"."observed_at" IS 'When the aggregator counted. No default: a tally with no time is refused.';
 COMMENT ON COLUMN "public"."region_withheld_tally"."updated_at" IS 'When the row was last written.';

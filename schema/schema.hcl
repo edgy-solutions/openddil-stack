@@ -1428,8 +1428,8 @@ table "region_wear_trends" {
 # region_withheld_tally_names_ok(jsonb) are created by the migration; this file
 # declares no functions. The third check below calls the first: the map holds
 # whole, non-negative numbers and their sum equals withheld_total. The fifth
-# calls the second: every reason name is lower-case letters, digits and
-# underscores.
+# calls the second: every reason name is one lower-case letter followed by
+# up to 63 lower-case letters, digits or underscores.
 table "region_withheld_tally" {
   schema = schema.public
 
