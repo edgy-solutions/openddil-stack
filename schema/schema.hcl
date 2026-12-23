@@ -1190,8 +1190,9 @@ table "parts_availability" {
 # -----------------------------------------------------------------------------
 # Three per-region aggregate tables populated by the openddil-projector's new
 # region_* handler modules consuming faust-regional's three rolled-up topics
-# on redpanda-hq. Each table is keyed by region_id alone — rollups are
-# region-level, not per-asset. Wide-JSONB shape for variable-length payloads
+# on redpanda-hq. Each table is keyed by (region_id, releasability_class) —
+# rollups are region-level, not per-asset, and one region holds one row per
+# audience class (20260908010000). Wide-JSONB shape for variable-length payloads
 # (top-factors, wear-trends components); narrow-column shape for the fixed-
 # severity-bucket fleet summary. Row count stays tiny (≤ a handful of
 # regions per deployment); ElectricSQL Shapes against region_id stay simple
@@ -1210,6 +1211,28 @@ table "region_fleet_summary" {
   column "region_id" {
     type = text
     null = false
+  }
+
+  # Partition key (20260908010000): one row per (region, releasability class).
+  # The class is the canonical rendering of the audience set, sorted and comma
+  # joined; the empty string is the class of contributors releasable to nobody.
+  column "releasability_class" {
+    type    = text
+    null    = false
+    default = ""
+  }
+
+  # Releasability labels (20260908000000). originator_nation stays NULL for
+  # rollups: an aggregate has no originator nation. releasable_to carries the
+  # row's class as an audience set.
+  column "originator_nation" {
+    type = text
+    null = true
+  }
+
+  column "releasable_to" {
+    type = sql("text[]")
+    null = true
   }
 
   # Severity buckets. The aggregator computes per-asset bucket assignment
@@ -1278,7 +1301,7 @@ table "region_fleet_summary" {
   }
 
   primary_key {
-    columns = [column.region_id]
+    columns = [column.region_id, column.releasability_class]
   }
 }
 
@@ -1293,6 +1316,28 @@ table "region_top_factors" {
   column "region_id" {
     type = text
     null = false
+  }
+
+  # Partition key (20260908010000): one row per (region, releasability class).
+  # The class is the canonical rendering of the audience set, sorted and comma
+  # joined; the empty string is the class of contributors releasable to nobody.
+  column "releasability_class" {
+    type    = text
+    null    = false
+    default = ""
+  }
+
+  # Releasability labels (20260908000000). originator_nation stays NULL for
+  # rollups: an aggregate has no originator nation. releasable_to carries the
+  # row's class as an audience set.
+  column "originator_nation" {
+    type = text
+    null = true
+  }
+
+  column "releasable_to" {
+    type = sql("text[]")
+    null = true
   }
 
   # JSON array shape: [{factor_id, count, severity_breakdown: {LEVEL: count}}].
@@ -1317,7 +1362,7 @@ table "region_top_factors" {
   }
 
   primary_key {
-    columns = [column.region_id]
+    columns = [column.region_id, column.releasability_class]
   }
 }
 
@@ -1341,6 +1386,28 @@ table "region_wear_trends" {
     null = false
   }
 
+  # Partition key (20260908010000): one row per (region, releasability class).
+  # The class is the canonical rendering of the audience set, sorted and comma
+  # joined; the empty string is the class of contributors releasable to nobody.
+  column "releasability_class" {
+    type    = text
+    null    = false
+    default = ""
+  }
+
+  # Releasability labels (20260908000000). originator_nation stays NULL for
+  # rollups: an aggregate has no originator nation. releasable_to carries the
+  # row's class as an audience set.
+  column "originator_nation" {
+    type = text
+    null = true
+  }
+
+  column "releasable_to" {
+    type = sql("text[]")
+    null = true
+  }
+
   # JSON array shape: [{component_id, unit, mean_rul_remaining, asset_count}].
   column "components" {
     type    = jsonb
@@ -1360,7 +1427,7 @@ table "region_wear_trends" {
   }
 
   primary_key {
-    columns = [column.region_id]
+    columns = [column.region_id, column.releasability_class]
   }
 }
 
