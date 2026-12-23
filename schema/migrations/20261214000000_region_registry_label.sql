@@ -1,7 +1,7 @@
 -- The region rollups and asset_registry carry a label in the store.
 --
 -- WHAT THIS IS
--- DESIGN-region-aggregates-label (lane 03, 14-17 Dec), store half. The
+-- The region-aggregates label design (14-17 Dec), store half. The
 -- aggregator now emits one class row per (region, full label), each carrying
 -- provenance.label (key and body; the nation value is the rollup form
 -- {"rollup": true, "release": [...]} and has no author, and no

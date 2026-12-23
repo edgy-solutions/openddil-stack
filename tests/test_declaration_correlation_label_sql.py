@@ -1,7 +1,7 @@
 """
 asset_declaration and asset_correlation carry the asset's full label:
-schema/migrations/20261213000000_declaration_correlation_label.sql, whose design
-is DESIGN-declarations-and-correlations-label. It needs 20261203000000
+schema/migrations/20261213000000_declaration_correlation_label.sql, built from
+the declarations-and-correlations label design. It needs 20261203000000
 (label_policy_held).
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
