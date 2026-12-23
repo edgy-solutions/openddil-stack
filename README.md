@@ -67,6 +67,13 @@ While `docker compose` is used for local development and testing, **Helm** is th
 
 The unified Helm chart for deploying the OpenDDIL node infrastructure is located at `helm/openddil-node/`. This chart manages the deployment of our services (like the Restate Projector) and automatically applies schema contracts via init containers.
 
+> **This folder cannot be installed as it stands.** It holds two templates and
+> no `Chart.yaml`, so the command below ends with `Chart.yaml file is missing`.
+> Its init container also applies `schema/schema.hcl` with the tool's `latest`
+> tag, which is not how the migrations under `schema/migrations/` are applied.
+> Whether the folder is mended or removed is not decided yet. The chart that
+> deployments install lives in the chart repository.
+
 ```bash
 # Install or upgrade the OpenDDIL node via Helm
 helm upgrade openddil ./helm/openddil-node -n openddil-namespace --install
