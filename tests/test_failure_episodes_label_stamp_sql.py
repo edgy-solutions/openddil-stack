@@ -442,3 +442,84 @@ def test_rows_written_before_the_migration_pass_it_unchanged():
     stamped = _stored(rows["stamped"])
     assert stamped["e_null"] == before["e_lk1"] and stamped["e_lk1"] == before["e_lk1"]
     assert rows["reg"] == [["1"]]
+
+
+def test_every_reason_the_chain_can_write_fits_the_refused_form():
+    """label_key_form admits refused:[a-z0-9_]+. Every reason literal the
+    migrations hand to lk2_no_key, or assign to the trigger's v_reason, must fit."""
+    reasons = set()
+    for f in MIGRATIONS.glob("*.sql"):
+        text = f.read_text(encoding="utf-8")
+        reasons.update(re.findall(r"lk2_no_key\"?\('([^']*)'", text))
+        reasons.update(re.findall(r"v_reason := '([^']*)'", text))
+    assert {"no_policy", "label_key_mismatch", "label_columns_mismatch"} <= reasons
+    assert [r for r in sorted(reasons) if not re.fullmatch(r"[a-z0-9_]+", r)] == []
+
+
+@requires_pg
+def test_a_reason_outside_the_refused_form_is_rejected_by_the_check_with_the_trigger_on():
+    # No code path writes such a reason today (see the test above). If one ever
+    # did, the trigger would pass the refused key through and the check would
+    # reject the insert, losing the episode: pinned here as the behaviour.
+    rows = _run("\n".join([
+        "CREATE TEMP TABLE outcome (name text, result text);",
+        *["DO $do$ BEGIN\n  %s\n  INSERT INTO outcome VALUES (%s, 'ok');\n"
+          "EXCEPTION WHEN check_violation THEN INSERT INTO outcome VALUES (%s, 'check_violation');\nEND $do$;"
+          % (_ins(name, "ATL", ["BDR"], _lit(key)), _lit(name), _lit(name))
+          for name, key in [("e_upper", "refused:Bad_Reason"), ("e_dash", "refused:bad-reason"),
+                            ("e_colon", "refused:bad:reason"), ("e_empty", "refused:"),
+                            ("e_good", "refused:good_reason_2")]],
+        "SELECT 'out', name, result FROM outcome ORDER BY 2;",
+        _rows("row"), _refusals("ref"),
+    ]))
+    assert {r[0]: r[1] for r in rows["out"]} == {
+        "e_upper": "check_violation", "e_dash": "check_violation", "e_colon": "check_violation",
+        "e_empty": "check_violation", "e_good": "ok"}
+    assert _stored(rows["row"]) == {"e_good": ("refused:good_reason_2", None)}
+    assert "ref" not in rows
+
+
+@requires_pg
+def test_an_update_of_a_refused_row_leaves_it_refused_and_uncounted():
+    rows = _run("\n".join([
+        _ins_lk2("e1", key=ZERO_KEY),
+        _tag("n0", "(SELECT sum(n) FROM label_refusal)"),
+        # Columns that would now stamp a good key; a cleared_at change as well.
+        "UPDATE failure_episodes SET originator_nation = 'CRD', releasable_to = ARRAY['ATL']::text[], "
+        "cleared_at = '2026-01-01T02:00:00Z' WHERE episode_id = 'e1';",
+        _rows("row"), _refusals("ref"), _registry("reg"),
+    ]))
+    assert rows["n0"] == [["1"]]
+    assert _stored(rows["row"]) == {"e1": ("refused:label_key_mismatch", None)}
+    assert rows["ref"] == [[TABLE, "label_key_mismatch", "", "1"]]
+    assert "reg" not in rows
+
+
+@requires_pg
+def test_an_update_of_an_lk1_row_with_a_changed_nation_is_rekeyed_from_its_columns():
+    rows = _run("\n".join([
+        _policy(POLICY_1),
+        _ins("e1", "ATL", ["BDR"], "label_key_of('ATL', ARRAY['BDR']::text[])",
+             "label_body_of('ATL', ARRAY['BDR']::text[])"),
+        _tag("old", "label_key_of('ATL', ARRAY['BDR']::text[])"),
+        "UPDATE failure_episodes SET originator_nation = 'CRD' WHERE episode_id = 'e1';",
+        _rows("row"), _registry("reg"), _refusals("ref"),
+        _tag("want", "label_key_of('CRD', ARRAY['BDR']::text[]) ||| label_body_of('CRD', ARRAY['BDR']::text[])"),
+    ]))
+    old_key = rows["old"][0][0]
+    want_key, want_body = rows["want"][0][0], json.loads(rows["want"][0][1])
+    assert want_key.startswith("lk1:") and want_key != old_key
+    assert _stored(rows["row"]) == {"e1": (want_key, want_body)}
+    assert sorted(r[0] for r in rows["reg"]) == sorted([old_key, want_key])
+    assert "ref" not in rows
+
+
+@requires_pg
+def test_an_update_of_an_lk2_row_with_a_changed_nation_is_refused_as_columns_mismatch():
+    rows = _run("\n".join([
+        _ins_lk2("e1"),
+        "UPDATE failure_episodes SET originator_nation = 'CRD' WHERE episode_id = 'e1';",
+        _rows("row"), _refusals("ref"),
+    ]))
+    assert _stored(rows["row"]) == {"e1": ("refused:label_columns_mismatch", None)}
+    assert rows["ref"] == [[TABLE, "label_columns_mismatch", "", "1"]]
