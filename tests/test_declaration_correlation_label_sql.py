@@ -269,22 +269,28 @@ class _Conn:
     """One psql session driven line by line, so that the order of two sessions is fixed."""
 
     def __init__(self, dsn: str):
+        # Unbuffered byte pipes: the reader below keeps its own buffer, so a wait
+        # on the pipe never misses a line that was already read.
         self.p = subprocess.Popen(["psql", "-X", "-q", "-A", "-t", "-F", "\t", "-d", dsn],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True, encoding="utf-8")
+                                  bufsize=0)
         self.n = 0
+        self.buf = b""
 
     def run(self, sql: str, timeout: float = 60.0) -> list[str]:
         self.n += 1
         mark = "sync-%d" % self.n
-        self.p.stdin.write(sql + "\nSELECT '%s';\n" % mark)
-        self.p.stdin.flush()
+        self.p.stdin.write((sql + "\nSELECT '%s';\n" % mark).encode("utf-8"))
         out, deadline = [], time.monotonic() + timeout
         while True:
-            left = deadline - time.monotonic()
-            assert left > 0 and select.select([self.p.stdout], [], [], left)[0], "psql did not answer: %r" % sql
-            line = self.p.stdout.readline().rstrip("\n")
-            assert line != "" or self.p.poll() is None, "psql exited"
+            while b"\n" not in self.buf:
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([self.p.stdout], [], [], left)[0], "psql did not answer: %r" % sql
+                chunk = os.read(self.p.stdout.fileno(), 65536)
+                assert chunk, "psql exited"
+                self.buf += chunk
+            raw, self.buf = self.buf.split(b"\n", 1)
+            line = raw.decode("utf-8")
             if line == mark:
                 return out
             if line:
