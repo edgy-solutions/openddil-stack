@@ -1424,9 +1424,12 @@ table "region_wear_trends" {
 # region-withheld-tally — contributors a region rollup left out of every class
 # row, counted by reason (migration 20261224000000). One row per (region,
 # rollup). Counts only: no asset id, label, nation, factor or severity. The
-# sum function region_withheld_tally_sum(jsonb) is created by the migration;
-# this file declares no functions. The third check below calls it: the map
-# holds whole, non-negative numbers and their sum equals withheld_total.
+# sum function region_withheld_tally_sum(jsonb) and the name function
+# region_withheld_tally_names_ok(jsonb) are created by the migration; this file
+# declares no functions. The third check below calls the first: the map holds
+# whole, non-negative numbers and their sum equals withheld_total. The fifth
+# calls the second: every reason name is lower-case letters, digits and
+# underscores.
 table "region_withheld_tally" {
   schema = schema.public
 
@@ -1476,6 +1479,14 @@ table "region_withheld_tally" {
 
   check "region_withheld_tally_total_check" {
     expr = "region_withheld_tally_sum(withheld_by_reason) IS NOT NULL AND region_withheld_tally_sum(withheld_by_reason) = withheld_total"
+  }
+
+  check "region_withheld_tally_total_width_check" {
+    expr = "withheld_total BETWEEN 0 AND 4294967295"
+  }
+
+  check "region_withheld_tally_reason_name_check" {
+    expr = "region_withheld_tally_names_ok(withheld_by_reason)"
   }
 }
 

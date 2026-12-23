@@ -1,7 +1,7 @@
 """
 The store's table for the region withheld tally:
-schema/migrations/20261224000000_region_withheld_tally.sql. It needs no earlier
-migration of this branch.
+schema/migrations/20261224000000_region_withheld_tally.sql. It uses no table, column
+or function that another migration adds.
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip). Each
@@ -56,6 +56,38 @@ def test_the_publication_does_not_name_the_table_outside_comments():
 def test_schema_hcl_has_the_table_with_the_same_six_columns():
     tbl = lbv._hcl_table(TABLE)
     assert re.findall(r'^  column "(\w+)" \{', tbl, re.M) == COLUMNS
+
+
+def _norm(expr: str) -> str:
+    return re.sub(r"\s+", "", expr.replace('"', "").replace("public.", ""))
+
+
+def _migration_checks() -> dict[str, str]:
+    m = re.search(r'CREATE TABLE "public"\."%s" \((.*?)\n\);' % TABLE, _code(), re.S)
+    assert m
+    found = {}
+    for c in re.finditer(r'CONSTRAINT "(\w+)"\s+CHECK \((.*?)\)(?:,\n|\Z)', m.group(1), re.S):
+        found[c.group(1)] = _norm(c.group(2))
+    return found
+
+
+def _hcl_checks() -> dict[str, str]:
+    tbl = lbv._hcl_table(TABLE)
+    return {n: _norm(e) for n, e in re.findall(r'check "(\w+)" \{\s*expr = "(.*?)"\s*\}', tbl, re.S)}
+
+
+def test_the_migration_has_five_checks():
+    assert len(_migration_checks()) == 5
+
+
+def test_schema_hcl_has_the_same_checks_as_the_migration():
+    assert _hcl_checks() == _migration_checks()
+
+
+def test_migration_sorts_after_the_registry_label_migration_and_is_in_atlas_sum():
+    assert MIGRATION.name > "20261214000000_region_registry_label.sql"
+    sum_lines = (lbv.MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
+    assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 
 
 # --- postgres ----------------------------------------------------------------
@@ -161,7 +193,93 @@ def test_a_negative_value_is_refused():
 
 @requires_pg
 def test_a_fractional_value_is_refused():
-    _refused(_good(by=lbv._jb({"no_label": 1.5}), total=1), "23514", "region_withheld_tally_total_check")
+    _refused(_good(by=lbv._jb({"no_label": 1.5}), total=2), "23514", "region_withheld_tally_total_check")
+
+
+@requires_pg
+def test_a_sum_past_the_widest_whole_number_is_refused():
+    by = lbv._jb({"a": 9223372036854775807, "b": 1})
+    _refused(_good(by=by, total=9223372036854775807), "23514", "region_withheld_tally_total_check")
+
+
+@requires_pg
+def test_a_value_written_as_two_point_zero_is_taken_as_two():
+    rows = lbv._run("\n".join([_good(by=lbv._jb({"no_label": 2.0}), total=2), _count("n")]))
+    assert rows["n"] == [["1"]]
+
+
+@requires_pg
+def test_a_null_inside_the_map_is_refused():
+    _refused(_good(by=lbv._jb({"no_label": None}), total=0), "23514", "region_withheld_tally_total_check")
+
+
+@requires_pg
+def test_the_widest_count_is_stored():
+    rows = lbv._run("\n".join([_good(by=lbv._jb({"no_label": 4294967295}), total=4294967295), _count("n")]))
+    assert rows["n"] == [["1"]]
+
+
+@requires_pg
+def test_a_count_past_32_bits_is_refused():
+    _refused(_good(by=lbv._jb({"no_label": 4294967296}), total=4294967296), "23514", "region_withheld_tally_total_width_check")
+
+
+@requires_pg
+def test_two_counts_whose_total_is_past_32_bits_are_refused():
+    _refused(_good(by=lbv._jb({"a": 4294967295, "b": 1}), total=4294967296), "23514", "region_withheld_tally_total_width_check")
+
+
+def _bad_name(name: str):
+    _refused(_good(by=lbv._jb({name: 1}), total=1), "23514", "region_withheld_tally_reason_name_check")
+
+
+@requires_pg
+def test_an_empty_reason_name_is_refused():
+    _bad_name("")
+
+
+@requires_pg
+def test_an_upper_case_reason_name_is_refused():
+    _bad_name("No_Label")
+
+
+@requires_pg
+def test_a_reason_name_with_a_space_is_refused():
+    _bad_name("no label")
+
+
+@requires_pg
+def test_a_reason_name_with_a_hyphen_is_refused():
+    _bad_name("no-label")
+
+
+@requires_pg
+def test_a_reason_name_with_a_letter_outside_a_to_z_is_refused():
+    _bad_name("\u00e9t\u00e9")
+
+
+@requires_pg
+def test_a_reason_name_that_ends_in_a_line_feed_is_refused():
+    _bad_name("no_label\n")
+
+
+@requires_pg
+def test_a_reason_name_of_200_letters_is_stored():
+    rows = lbv._run("\n".join([_good(by=lbv._jb({"a" * 200: 1}), total=1), _count("n")]))
+    assert rows["n"] == [["1"]]
+
+
+@requires_pg
+def test_the_names_function_directly():
+    # SQL NULL: the CASE has no branch for it that gives NULL, but
+    # jsonb_typeof(NULL) IS DISTINCT FROM 'object' is true, so it gives true.
+    cases = [("'{}'::jsonb", "true"), ("'{\"a_1\":2}'::jsonb", "true"), ("'[]'::jsonb", "true"),
+             ("'{\"\":1}'::jsonb", "false"), ("'{\"A\":1}'::jsonb", "false"),
+             ("NULL::jsonb", "true")]
+    body = "\n".join("SELECT 'f%d', region_withheld_tally_names_ok(%s)::text;" % (i, a) for i, (a, _) in enumerate(cases))
+    rows = lbv._run(body)
+    for i, (_, want) in enumerate(cases):
+        assert rows["f%d" % i] == [[want]], cases[i]
 
 
 @requires_pg
@@ -191,7 +309,9 @@ def test_a_region_id_that_holds_a_bar_is_stored_as_given():
 def test_the_sum_function_directly():
     cases = [("'{}'::jsonb", "0"), ("'{\"a\":2,\"b\":3}'::jsonb", "5"), ("'[]'::jsonb", NULL := lbv.NULL_MARK),
              ("'{\"a\":\"2\"}'::jsonb", NULL), ("'{\"a\":-1}'::jsonb", NULL), ("'{\"a\":1.5}'::jsonb", NULL),
-             ("NULL::jsonb", NULL)]
+             ("NULL::jsonb", NULL),
+             ("'{\"a\":9223372036854775807,\"b\":1}'::jsonb", NULL), ("'{\"a\":null}'::jsonb", NULL),
+             ("'{\"a\":2.0}'::jsonb", "2")]
     body = "\n".join("SELECT 'f%d', coalesce(region_withheld_tally_sum(%s)::text, '%s');" % (i, a, NULL)
                      for i, (a, _) in enumerate(cases))
     rows = lbv._run(body)
