@@ -341,3 +341,89 @@ def test_the_migration_stamps_registry_rows_stored_before_it_and_a_second_run_ch
     assert rows["nd"][0] == ["refused:no_label_record", NULL, NULL]
     assert rows["b"] == rows["a"]
     assert rows["triggers"] == [["trg_label_stamp_registry,trg_label_stamp_rollup,trg_label_stamp_rollup,trg_label_stamp_rollup"]]
+
+
+@requires_pg
+def test_a_refused_declaration_is_copied_to_the_registry_as_it_is_and_follows_its_repair():
+    rows = lbv._run("\n".join([
+        _active(A, DECL),
+        # No dims at all: the declaration is refused (dimension_missing) and has no label.
+        _decl_row("bad", "ATL", [], None),
+        "SELECT 'decl', label_key, coalesce(label::text, '%s'), coalesce(label_declared_under, '%s') "
+        "FROM asset_declaration WHERE asset_id = 'bad';" % (NULL, NULL),
+        _reg_row("bad"),
+        _reg("copied", "bad"),
+        # The registry row first, then a refused declaration landing.
+        _reg_row("late"),
+        _decl_row("late", "ATL", [], None),
+        _reg("late", "late"),
+        # The declaration is repaired: the registry row follows.
+        "UPDATE asset_declaration SET dims = '{\"data_rights_holder\": [\"H1\"]}' WHERE asset_id = 'bad';",
+        _reg("fixed", "bad"),
+        "SELECT 'fixed_decl', label_key FROM asset_declaration WHERE asset_id = 'bad';",
+    ]))
+    d = rows["decl"][0]
+    assert d[0] == "refused:dimension_missing" and d[1] == NULL
+    assert rows["copied"][0] == [d[0], NULL, d[2]]
+    assert rows["late"][0] == rows["copied"][0]
+    assert rows["fixed"][0][0] == rows["fixed_decl"][0][0] and rows["fixed"][0][0].startswith("lk2:")
+
+
+@requires_pg
+def test_a_rollup_row_valid_then_refused_then_valid_again_is_counted_once_per_refusal():
+    good = _body(["ATL"], ["H1"])
+    wrong_key = ("UPDATE region_fleet_summary SET label_key = %s, label = %s WHERE region_id = 'R1';"
+                 % (lbv._lit(KEY_ATL_NO_HOLDER), lbv._jb(good)))
+    right_key = ("UPDATE region_fleet_summary SET label_key = %s, label = %s WHERE region_id = 'R1';"
+                 % (lbv._lit(KEY_ATL_H1), lbv._jb(good)))
+    count = "SELECT 'n', coalesce(sum(n), 0) FROM label_refusal WHERE table_name = 'region_fleet_summary';"
+    rows = lbv._run("\n".join([
+        _active(A, DECL),
+        _region("region_fleet_summary", "R1", KEY_ATL_H1, ["ATL"], key=KEY_ATL_H1, body=good),
+        _shown("v1", "region_fleet_summary", "R1"), count.replace("'n'", "'n1'"),
+        wrong_key,
+        _shown("refused", "region_fleet_summary", "R1"), count.replace("'n'", "'n2'"),
+        # a write that leaves the refused row as it is is not counted again
+        "UPDATE region_fleet_summary SET asset_count = 9 WHERE region_id = 'R1';",
+        count.replace("'n'", "'n3'"),
+        right_key,
+        _shown("v2", "region_fleet_summary", "R1"), count.replace("'n'", "'n4'"),
+        wrong_key, count.replace("'n'", "'n5'"),
+        _shown("refused2", "region_fleet_summary", "R1"),
+    ]))
+    for tag in ("v1", "v2"):
+        r = rows[tag][0]
+        assert r[0] == KEY_ATL_H1 and r[1] == KEY_ATL_H1 and json.loads(r[2]) == good and r[3] == A, tag
+    for tag in ("refused", "refused2"):
+        assert rows[tag][0][1:] == ["refused:label_key_mismatch", NULL, NULL], tag
+    assert [rows[k] for k in ("n1", "n2", "n3", "n4", "n5")] == [[["0"]], [["1"]], [["1"]], [["1"]], [["2"]]]
+
+
+@requires_pg
+def test_a_policy_switched_from_active_to_none_leaves_stored_stamps_until_each_row_is_written():
+    # Pinned as it is: nothing restamps on deactivation (the activate script
+    # restamps in its own transaction); a registry write then gives NULLs, a
+    # region row rewritten with its label keeps it (the rollup stamp reads the
+    # held declaration, not which policy is active).
+    off = "UPDATE label_policy_held SET active = false WHERE active;"
+    rows = lbv._run("\n".join([
+        _active(A, DECL),
+        _decl_row("1010", "ATL", [], {"data_rights_holder": ["H1"]}),
+        _reg_row("1010"),
+        _region("region_fleet_summary", "R1", KEY_ATL_H1, ["ATL"], key=KEY_ATL_H1, body=_body(["ATL"], ["H1"])),
+        _reg("before", "1010"), _shown("rbefore", "region_fleet_summary", "R1"),
+        off,
+        "SELECT 'active', count(*) FROM label_policy_held WHERE active;",
+        _reg("after", "1010"), _shown("rafter", "region_fleet_summary", "R1"),
+        "SELECT 'decl', label_key, label_declared_under FROM asset_declaration WHERE asset_id = '1010';",
+        "UPDATE asset_registry SET divergent = true WHERE asset_id = '1010';",
+        _reg("written", "1010"),
+        "UPDATE region_fleet_summary SET asset_count = 3 WHERE region_id = 'R1';",
+        _shown("rwritten", "region_fleet_summary", "R1"),
+    ]))
+    assert rows["active"] == [["0"]]
+    assert rows["before"][0][0].startswith("lk2:") and rows["before"][0][2] == A
+    assert rows["after"] == rows["before"] and rows["rafter"] == rows["rbefore"]
+    assert rows["decl"][0][0] == rows["before"][0][0]
+    assert rows["written"][0] == [NULL, NULL, NULL]
+    assert rows["rwritten"] == rows["rbefore"]
