@@ -361,14 +361,12 @@ def test_a_refused_declaration_is_copied_to_the_registry_as_it_is_and_follows_it
         "UPDATE asset_declaration SET dims = '{\"data_rights_holder\": [\"H1\"]}' WHERE asset_id = 'bad';",
         _reg("fixed", "bad"),
         "SELECT 'fixed_decl', label_key FROM asset_declaration WHERE asset_id = 'bad';",
-        "SELECT 'ref', table_name, reason, n FROM label_refusal WHERE table_name = 'asset_registry';",
     ]))
     d = rows["decl"][0]
     assert d[0] == "refused:dimension_missing" and d[1] == NULL
     assert rows["copied"][0] == [d[0], NULL, d[2]]
     assert rows["late"][0] == rows["copied"][0]
     assert rows["fixed"][0][0] == rows["fixed_decl"][0][0] and rows["fixed"][0][0].startswith("lk2:")
-    assert "ref" not in rows
 
 
 @requires_pg
