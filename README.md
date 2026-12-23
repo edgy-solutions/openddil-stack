@@ -139,3 +139,7 @@ openddil-regional-stack/ ← Regional Hub infrastructure
 openddil-sensor-ingest/  ← Sensor Ingestion Gateway (Phase 7.1)
 openddil-tactical-agents/← Faust Autonomous Agents & Local Read Projector (Phase 7.2)
 ```
+
+## SBOMs
+
+CI publishes CycloneDX JSON SBOMs as workflow artifacts: `sbom-asset-registry-service.cdx.json` (the image built by `docker-build-asset-registry.yml`) and `sbom-source.cdx.json` (the repository source, from `sbom.yml`). Download them from the run's Artifacts section.
