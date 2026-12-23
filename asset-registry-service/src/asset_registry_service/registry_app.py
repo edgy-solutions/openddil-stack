@@ -20,6 +20,7 @@ import asyncio
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 import aiokafka
@@ -66,7 +67,7 @@ class _HqProducerService(faust.Service):
             self._producer = None
             log.info("%s: hq producer stopped", self._label)
 
-    async def send(self, topic: str, key: str, value: bytes) -> None:
+    async def send(self, topic: str, key: str, value: Optional[bytes]) -> None:
         if self._producer is None:
             raise RuntimeError("HQ producer not started")
         await self._producer.send_and_wait(
@@ -177,6 +178,97 @@ class _PublishGate:
     def mark_sent(self, asset_id: str, payload: bytes, now: float) -> None:
         self._last[asset_id] = (payload, now)
 
+    def forget(self, asset_id: str) -> None:
+        self._last.pop(asset_id, None)
+
+
+# ---------------------------------------------------------------------------
+# registry-sync: the registry as a compacted topic for the edges (ADR-0032 c).
+# ---------------------------------------------------------------------------
+SYNC_RECORD_VERSION = 1
+
+
+def _rfc3339(moment) -> Optional[str]:
+    """A timestamptz as RFC 3339 in UTC; None stays None."""
+    if moment is None:
+        return None
+    if isinstance(moment, str):
+        return moment
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class _SyncPublisher:
+    """Publishes registry rows to the compacted registry-sync topic.
+
+    One record per asset, key = asset_id. The value is v1 JSON: v, asset_id,
+    edge_id, region_id, assignment_source, assigned_at, assigned_by,
+    observed_edge_id, divergent, platform_variant, rev. It carries no label
+    and no releasability: an edge stamps its rows from its own declarations.
+
+    rev is the publisher's epoch milliseconds, made strictly increasing per
+    asset in memory (max(now_ms, last + 1)), so an edge can reject a record
+    older than the one it holds. It is left out of the bytes the gate
+    compares, or every record would look changed.
+    """
+
+    def __init__(self, producer, topic: str, republish_seconds: float = 300.0,
+                 now_ms: Optional[Callable[[], int]] = None) -> None:
+        self._producer = producer
+        self.topic = topic
+        self.gate = _PublishGate(republish_seconds)
+        self._now_ms = now_ms or (lambda: int(time.time() * 1000))
+        self._last_rev: dict[str, int] = {}
+
+    def _next_rev(self, asset_id: str) -> int:
+        rev = max(self._now_ms(), self._last_rev.get(asset_id, -1) + 1)
+        self._last_rev[asset_id] = rev
+        return rev
+
+    async def publish(self, row, now: float) -> None:
+        """Send the row when it changed or republish_seconds have passed.
+        Never raises: a failed send is logged and left unrecorded in the
+        gate, so the next observation retries it."""
+        if not self.topic:
+            return
+        record = {
+            "v": SYNC_RECORD_VERSION,
+            "asset_id": row.asset_id,
+            "edge_id": row.edge_id,
+            "region_id": row.region_id,
+            "assignment_source": row.assignment_source,
+            "assigned_at": _rfc3339(row.assigned_at),
+            "assigned_by": row.assigned_by,
+            "observed_edge_id": row.observed_edge_id,
+            "divergent": row.divergent,
+            "platform_variant": row.platform_variant,
+        }
+        comparable = json.dumps(record).encode("utf-8")
+        if not self.gate.due(row.asset_id, comparable, now):
+            return
+        record["rev"] = self._next_rev(row.asset_id)
+        try:
+            # produces: "${ASSET_REGISTRY_SYNC_TOPIC:-registry-sync}"
+            await self._producer.send(
+                self.topic, key=row.asset_id,
+                value=json.dumps(record).encode("utf-8"),
+            )
+        except Exception as exc:
+            log.warning("registry-sync publish failed for %s: %s",
+                        row.asset_id, exc)
+        else:
+            self.gate.mark_sent(row.asset_id, comparable, now)
+
+    async def publish_tombstone(self, asset_id: str) -> None:
+        """Delete the asset's record from the compacted topic: key = asset_id,
+        value None. Nothing calls this yet; the service has no delete path."""
+        if not self.topic:
+            return
+        self.gate.forget(asset_id)
+        # produces: "${ASSET_REGISTRY_SYNC_TOPIC:-registry-sync}"
+        await self._producer.send(self.topic, key=asset_id, value=None)
+
 
 async def _handle_observation(
     raw: bytes,
@@ -187,6 +279,7 @@ async def _handle_observation(
     hq_producer,
     gate: _PublishGate,
     clock: Callable[[], float] = time.monotonic,
+    sync: Optional[_SyncPublisher] = None,
     db=db,
     ea=ea,
 ) -> None:
@@ -268,20 +361,24 @@ async def _handle_observation(
         "platform_variant": row.platform_variant,
     }).encode("utf-8")
     now = clock()
-    if not gate.due(asset_id, payload, now):
-        return
-    try:
-        # produces: "${ASSET_REGISTRY_OUTPUT_TOPIC:-asset-registry-events}"
-        await hq_producer.send(output_topic, key=asset_id, value=payload)
-    except Exception as exc:
-        # A failed publish is recoverable -- the row IS in
-        # postgres; consumers will catch up at startup via the
-        # bulk SELECT. Nothing was recorded in the gate, so the next
-        # observation retries even if byte-identical, and the periodic
-        # re-publish covers consumers that missed an event.
-        log.warning("publish failed for %s: %s", asset_id, exc)
-    else:
-        gate.mark_sent(asset_id, payload, now)
+    if gate.due(asset_id, payload, now):
+        try:
+            # produces: "${ASSET_REGISTRY_OUTPUT_TOPIC:-asset-registry-events}"
+            await hq_producer.send(output_topic, key=asset_id, value=payload)
+        except Exception as exc:
+            # A failed publish is recoverable -- the row IS in
+            # postgres; consumers will catch up at startup via the
+            # bulk SELECT. Nothing was recorded in the gate, so the next
+            # observation retries even if byte-identical, and the periodic
+            # re-publish covers consumers that missed an event.
+            log.warning("publish failed for %s: %s", asset_id, exc)
+        else:
+            gate.mark_sent(asset_id, payload, now)
+
+    # The registry-sync record goes out after, and its failure cannot reach
+    # the send above or the upsert: publish() does not raise.
+    if sync is not None:
+        await sync.publish(row, now)
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +394,7 @@ def make_edge_app(
     web_port: int,
     static_region: Optional[str] = None,
     republish_seconds: float = 300.0,
+    sync_topic: str = "",
 ) -> faust.App:
     """Build a Faust App bound to ONE edge broker.
 
@@ -306,6 +404,7 @@ def make_edge_app(
       * upsert into asset_registry (postgres) per ADR-0028 priority rules
       * publish the resulting row to asset-registry-events on HQ, only
         when it changed or republish_seconds have passed (0 = always)
+      * when sync_topic is set, also publish a v1 record to it (registry-sync)
 
     static_region: optional fallback region_id used when
     edge_assignment yields the configured fallback (no FOB list / no
@@ -315,6 +414,8 @@ def make_edge_app(
     "no overlay" path.
     """
     gate = _PublishGate(republish_seconds)
+    sync = (_SyncPublisher(hq_producer, sync_topic, republish_seconds)
+            if sync_topic else None)
     app_id = f"asset-registry-{edge_id}"
     app = faust.App(
         app_id,
@@ -335,6 +436,7 @@ def make_edge_app(
                 output_topic=output_topic,
                 hq_producer=hq_producer,
                 gate=gate,
+                sync=sync,
             )
 
     # Faust requires agents to be named in the module scope so the

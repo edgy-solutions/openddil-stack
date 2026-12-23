@@ -145,8 +145,9 @@ def main() -> int:
         raise RuntimeError("ASSET_REGISTRY_EDGES yielded no edges to subscribe to")
 
     log.info(
-        "asset-registry-service starting: edges=%s hq=%s input=%s output=%s",
+        "asset-registry-service starting: edges=%s hq=%s input=%s output=%s sync=%s",
         [e[0] for e in edges], cfg.kafka_brokers, cfg.input_topic, cfg.output_topic,
+        cfg.sync_topic or "(off)",
     )
 
     republish_seconds = _parse_republish_seconds(
@@ -182,6 +183,7 @@ def main() -> int:
             edge_broker_url=edge_broker,
             input_topic=cfg.input_topic,
             output_topic=cfg.output_topic,
+            sync_topic=cfg.sync_topic,
             hq_producer=hq_producer,
             web_port=port,
             static_region=cfg.edge_regions.get(edge_id),

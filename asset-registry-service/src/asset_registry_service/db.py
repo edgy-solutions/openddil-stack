@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncpg
 import logging
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,9 @@ class RegistryRow:
     observed_edge_id: Optional[str] = None
     divergent: bool = False
     platform_variant: str = ""
+    # When the current assignment was made (timestamptz). None only for a
+    # row built outside the database.
+    assigned_at: Optional[datetime] = None
 
 
 # Module-level pool; initialized once in init_pool().
@@ -156,7 +160,8 @@ async def upsert_observation(
         # selected by Python) rather than a clever ON CONFLICT clause --
         # easier to reason about + audit.
         existing = await conn.fetchrow(
-            'SELECT edge_id, region_id, assignment_source, platform_variant '
+            'SELECT edge_id, region_id, assignment_source, platform_variant, '
+            '       assigned_at, assigned_by '
             'FROM asset_registry WHERE asset_id = $1',
             asset_id,
         )
@@ -189,12 +194,13 @@ async def upsert_observation(
             #
             # NULL, not '' / '{}', when the observation carries nothing: an
             # absent claim and a claim of nothing are different absences.
-            await conn.execute(
+            inserted = await conn.fetchrow(
                 'INSERT INTO asset_registry '
                 '(asset_id, edge_id, region_id, assignment_source, '
                 ' assigned_by, last_observed_at, observed_edge_id, divergent, '
                 ' originator_nation, releasable_to, platform_variant) '
-                'VALUES ($1, $2, $3, $4, $5, now(), $6, $7, $8, $9, $10)',
+                'VALUES ($1, $2, $3, $4, $5, now(), $6, $7, $8, $9, $10) '
+                'RETURNING assigned_at',
                 asset_id, proposed_edge_id, proposed_region_id,
                 proposed_source, proposed_by, observed_edge_id, divergent,
                 originator_nation or None,
@@ -210,6 +216,7 @@ async def upsert_observation(
                 observed_edge_id=observed_edge_id,
                 divergent=divergent,
                 platform_variant=platform_variant or "",
+                assigned_at=(inserted or {}).get("assigned_at"),
             )
 
         existing_source = existing["assignment_source"]
@@ -220,14 +227,14 @@ async def upsert_observation(
             # position). Replace the assignment + reset assigned_at.
             divergent = proposed_edge_id != observed_edge_id
             kept_variant = platform_variant or existing.get("platform_variant") or ""
-            await conn.execute(
+            replaced = await conn.fetchrow(
                 'UPDATE asset_registry SET '
                 '  edge_id = $2, region_id = $3, assignment_source = $4, '
                 '  assigned_by = $5, assigned_at = now(), '
                 '  last_observed_at = now(), observed_edge_id = $6, '
                 '  divergent = $7, platform_variant = $8'
                 + label_set.format(n=9, m=10) +
-                ' WHERE asset_id = $1',
+                ' WHERE asset_id = $1 RETURNING assigned_at',
                 asset_id, proposed_edge_id, proposed_region_id,
                 proposed_source, proposed_by, observed_edge_id, divergent,
                 kept_variant, *label_args,
@@ -241,6 +248,7 @@ async def upsert_observation(
                 observed_edge_id=observed_edge_id,
                 divergent=divergent,
                 platform_variant=kept_variant,
+                assigned_at=(replaced or {}).get("assigned_at"),
             )
 
         # Existing assignment >= proposed priority -> keep it. Just
@@ -263,8 +271,9 @@ async def upsert_observation(
             edge_id=kept_edge_id,
             region_id=kept_region_id,
             assignment_source=existing_source,
-            assigned_by="",  # not refreshed in the keep path
+            assigned_by=existing.get("assigned_by") or "",  # not refreshed in the keep path
             observed_edge_id=observed_edge_id,
             divergent=divergent,
             platform_variant=kept_variant,
+            assigned_at=existing.get("assigned_at"),
         )

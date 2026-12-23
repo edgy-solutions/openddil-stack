@@ -12,6 +12,7 @@ fake to match.
 """
 from __future__ import annotations
 import asyncio
+from datetime import datetime, timezone
 import pytest
 from typing import Any
 from contextlib import asynccontextmanager
@@ -24,9 +25,15 @@ class FakeConn:
     fetchrow() and records every execute() for assertion."""
     def __init__(self, seeded_row: dict | None = None):
         self.seeded_row = seeded_row
+        self.assigned_at = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
         self.executed: list[tuple[str, tuple]] = []
 
     async def fetchrow(self, sql: str, *args):
+        if "RETURNING" in sql:
+            # A write that hands its row back: recorded like execute(), and
+            # answered with the column the service reads back.
+            self.executed.append((" ".join(sql.split()), args))
+            return {"assigned_at": self.assigned_at}
         return self.seeded_row
 
     async def execute(self, sql: str, *args):
