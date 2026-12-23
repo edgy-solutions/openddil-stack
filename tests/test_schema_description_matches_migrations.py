@@ -516,6 +516,18 @@ def test_plant_column_null_rule_changed_in_the_file():
 
 
 @requires_pg
+def test_plant_column_renamed_in_the_file():
+    # A rename shows as two lines, one for each side: the comparison does not
+    # guess that the two names are one column.
+    planted = _plant("asset_declaration", 'column "serial" {', 'column "serial_no" {')
+    found = differences(planted, _catalog_side())
+    assert sorted(found) == [
+        "column asset_declaration.serial is only in the migrations",
+        "column asset_declaration.serial_no is only in the description file",
+    ], found
+
+
+@requires_pg
 def test_plant_primary_key_column_dropped_in_the_file():
     # Dropping one of the two key columns (not reordering): the comparison is
     # order-sensitive, but a drop is the plainer break and changes the length.
