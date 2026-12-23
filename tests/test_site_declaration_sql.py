@@ -117,3 +117,55 @@ def test_the_stored_dims_check_equals_the_one_on_asset_declaration_and_a_second_
     rows = lbv._run("\n".join([defs % "'d'", n % "'n1'", again, n % "'n2'"]))
     assert len(rows["d"]) == 2 and rows["d"][0] == rows["d"][1]
     assert rows["n1"] == rows["n2"]
+
+
+# --- postgres: a table already there in another shape; the publication ----------
+
+ELECTRIFY = (lbv.REPO_ROOT / "electric" / "electrify.sql").read_text(encoding="utf-8")
+PUBLISHED = ("SELECT %s, tablename FROM pg_publication_tables WHERE pubname = 'electric_publication' "
+             "AND schemaname = 'public' AND tablename IN ('site_declaration', 'asset_declaration', 'asset_correlation') "
+             "ORDER BY 2;")
+
+
+def _before_site() -> Path:
+    return lbv.MIGRATIONS / sorted(f for f in lbv.MIGRATIONS.glob("*.sql") if f.name < "20261205000000")[-1].name
+
+
+@requires_pg
+def test_a_site_declaration_table_lacking_the_columns_fails_the_file_and_changes_nothing():
+    old = "CREATE TABLE site_declaration (declaration_id text PRIMARY KEY, kind text, note text);"
+    proc = lbv._run_psql("\n".join(["\\set ON_ERROR_STOP 1", "BEGIN;", lbv.FRESH_GUARD, lbv._chain(upto=_before_site()),
+                                    old, MIGRATION.replace("BEGIN;", "").replace("COMMIT;", ""),
+                                    "ROLLBACK;", ""]))
+    assert proc.returncode != 0 and 'column "status" does not exist' in proc.stderr
+
+
+@requires_pg
+def test_known_gap_a_site_declaration_table_with_the_columns_but_no_checks_is_kept_unchecked():
+    # KNOWN GAP: the migration should fail, or check what it finds, when site_declaration already exists.
+    # CREATE TABLE IF NOT EXISTS skips it silently: when the table has the columns, the file succeeds
+    # and none of the ten checks exist, so a row the checks would refuse is stored.
+    create = re.search(r'CREATE TABLE IF NOT EXISTS "public"\."site_declaration" \((.*?)\n\);', MIGRATION, re.S).group(1)
+    columns = [x.rstrip(",") for x in create.split("\n") if re.match(r'  "\w+" ', x)]
+    old = 'CREATE TABLE "public"."site_declaration" (\n%s\n);' % ",\n".join(columns)
+    count = ("SELECT %s, (SELECT count(*) FROM pg_constraint WHERE conrelid = 'site_declaration'::regclass "
+             "AND contype IN ('c', 'p')) ;")
+    again = MIGRATION.replace("BEGIN;", "").replace("COMMIT;", "")
+    rows = lbv._run("\n".join([old, again, count % "'k'", _row(status="'deleted'"),
+                               "SELECT 'bad', status FROM site_declaration;"]), upto=_before_site())
+    assert rows["k"] == [["0"]] and rows["bad"] == [["deleted"]]
+
+
+@requires_pg
+def test_the_publication_holds_site_declaration_after_electrify_and_only_once():
+    # electrify.sql, not the migration, puts the table in the publication; run it over the whole chain.
+    rows = lbv._run("\n".join([ELECTRIFY, PUBLISHED % "'p1'", ELECTRIFY, PUBLISHED % "'p2'"]))
+    assert rows["p1"] == rows["p2"]
+    assert [r[0] for r in rows["p1"]] == ["asset_correlation", "asset_declaration", "site_declaration"]
+
+
+@requires_pg
+def test_the_migration_alone_does_not_publish_the_table():
+    # The file says nothing of the publication, so before electrify.sql the table is in none.
+    sql = "SELECT 'n', count(*) FROM pg_publication_tables WHERE tablename = 'site_declaration';"
+    assert lbv._run(sql)["n"] == [["0"]]
