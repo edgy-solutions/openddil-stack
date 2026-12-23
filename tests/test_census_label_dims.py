@@ -2308,3 +2308,147 @@ def test_u_only_ids_table_names_and_the_registry_edge_are_printed(tmp_path, pol,
     text = so + err + (out / "census.json").read_text(encoding="utf-8") + (out / "census.md").read_text(encoding="utf-8")
     for v in SECRET_VALUES:
         assert v not in text, v
+
+
+# ---------------------------------------------------------------------------
+# Follow-up: --gate against undeclared assets, id case and whitespace, SQL columns
+# ---------------------------------------------------------------------------
+
+def _undeclared_gate(tmp_path, pol, capsys, mismatch: bool, undeclared: bool):
+    fake = GateFake(pep_indexes=("index-b.json",) if mismatch else ("index.json",),
+                    rows=[asset("A1", FULL)], nb_policy=STORE_ID,
+                    registry=[("U1", "edge-1")] if undeclared else [])
+    return _gate(tmp_path, pol, capsys, fake)[1]
+
+
+def test_gate_u_an_undeclared_asset_alone_exits_1_and_the_gate_still_passes(tmp_path, pol, capsys):
+    code, out, so, err = _undeclared_gate(tmp_path, pol, capsys, mismatch=False, undeclared=True)
+    assert code == 1 and err == ""
+    assert ["gate", "result", "pass"] in _gate_lines(so)
+    assert result_json(out)["gate"]["result"] == "pass"
+
+
+def test_gate_u_a_gate_mismatch_alone_exits_4(tmp_path, pol, capsys):
+    code, out, _, err = _undeclared_gate(tmp_path, pol, capsys, mismatch=True, undeclared=False)
+    assert code == 4 and "no_body_id_mismatch" in err
+    assert result_json(out)["undeclared_assets"]["findings"] == []
+
+
+def test_gate_u_a_gate_mismatch_beats_an_undeclared_asset_and_both_are_reported(tmp_path, pol, capsys):
+    code, out, so, err = _undeclared_gate(tmp_path, pol, capsys, mismatch=True, undeclared=True)
+    assert code == 4
+    assert "no_body_id_mismatch" in err
+    assert "undeclared_asset\tU1\tasset_undeclared\tregistry\tedge-1\t-\n" in so
+    r = result_json(out)
+    assert r["gate"]["result"] == "no_body_id_mismatch"
+    assert set(_ua(out)) == {"U1"}
+
+
+def test_gate_u_neither_condition_exits_0(tmp_path, pol, capsys):
+    code, _, _, err = _undeclared_gate(tmp_path, pol, capsys, mismatch=False, undeclared=False)
+    assert code == 0 and err == ""
+
+
+def test_gate_u_an_undeclared_asset_does_not_stop_the_gate_reads(tmp_path, pol, capsys):
+    fake = GateFake(rows=[asset("A1", FULL)], nb_policy=STORE_ID, registry=[("U1", "edge-1")])
+    _gate(tmp_path, pol, capsys, fake)
+    assert fake.cats  # the gate ran and read its files although the census found a gap
+
+
+# --- ids that differ by case or surrounding whitespace -------------------------
+# The census compares ids as exact strings: no case folding, no trimming, in the
+# join between the universe tables and asset_declaration, and between the
+# universe tables themselves. These tests pin what it does today.
+
+def test_ids_u_an_id_differing_only_by_case_is_not_declared_by_the_other_case(tmp_path, pol, capsys):
+    fake = Fake([asset("Alpha-1", FULL)], registry=[("alpha-1", "edge-1")])
+    code, out, _, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1
+    assert set(_ua(out)) == {"alpha-1"}
+    assert _ua(out)["alpha-1"]["verdict"] == "asset_undeclared"
+
+
+def test_ids_u_the_same_id_in_two_cases_across_tables_is_two_findings_not_one(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("Zed", "edge-1")], telemetry=["zed"], cm=["ZED"])
+    _, out, _, _ = go(tmp_path, pol, fake, capsys=capsys)
+    f = _ua(out)
+    assert set(f) == {"Zed", "zed", "ZED"}
+    assert [f[k]["seen_in"] for k in ("Zed", "zed", "ZED")] == [["registry"], ["telemetry"], ["cm"]]
+
+
+def test_ids_u_an_exception_for_one_case_does_not_excuse_another_case(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("Zed", "edge-1"), ("zed", "edge-1")])
+    lst = _exc_list(tmp_path, assets=[{"asset_id": "zed", "reason": "r"}])
+    code, out, _, _ = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert code == 1
+    f = _ua(out)
+    assert f["zed"]["verdict"] == "undeclared_accepted" and f["Zed"]["verdict"] == "asset_undeclared"
+
+
+def test_ids_u_a_declaration_with_surrounding_spaces_does_not_declare_the_trimmed_id(tmp_path, pol, capsys):
+    fake = Fake([asset(" D1 ", FULL)], registry=[("D1", "edge-1")])
+    code, out, _, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1
+    assert set(_ua(out)) == {"D1"}
+
+
+def test_ids_u_a_universe_id_with_surrounding_spaces_is_kept_as_read_and_is_its_own_finding(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("U1", "edge-1")], telemetry=[" U1"], cm=["U1 "])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1
+    f = _ua(out)
+    assert set(f) == {"U1", " U1", "U1 "}
+    assert f["U1"]["seen_in"] == ["registry"]
+    assert f[" U1"]["seen_in"] == ["telemetry"] and f["U1 "]["seen_in"] == ["cm"]
+
+
+def test_ids_u_an_exception_for_the_trimmed_id_does_not_excuse_the_padded_id(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[(" U1", "edge-1")])
+    lst = _exc_list(tmp_path, assets=[{"asset_id": "U1", "reason": "r"}])
+    code, out, so, _ = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert code == 1
+    assert _ua(out)[" U1"]["verdict"] == "asset_undeclared"
+    assert "exception_unused" in so  # the trimmed exception names no id the store holds
+
+
+def test_ids_u_an_exception_id_with_surrounding_spaces_is_not_a_valid_asset_id(tmp_path, pol, capsys):
+    # ASSET_ID_RE has no space: a padded id cannot be signed onto the list.
+    lst = _exc_list(tmp_path, assets=[{"asset_id": " U1", "reason": "r"}])
+    code, _, _, err = go(tmp_path, pol, Fake([asset("D1", FULL)]), "--accepted-list", str(lst), capsys=capsys)
+    assert code == 3 and "REFUSED" in err
+
+
+# --- the SQL names columns the registry migration defines ----------------------
+
+REGISTRY_MIGRATION = REPO_ROOT / "schema" / "migrations" / "20260604202813_phase8_asset_registry.sql"
+_SQL_WORDS = {"select", "union", "all", "from", "order", "by", "coalesce", "text", "end", "uni"}
+
+
+def _migration_columns(table: str) -> set[str]:
+    text = REGISTRY_MIGRATION.read_text(encoding="utf-8")
+    m = re.search(rf'CREATE TABLE "public"\."{table}" \((.*?)\n\);', text, re.S)
+    assert m, f"{table} is not created in {REGISTRY_MIGRATION.name}"
+    cols = set()
+    for line in m.group(1).splitlines():
+        c = re.match(r'\s*"([a-z_]+)"\s+[a-z]', line)
+        if c:
+            cols.add(c.group(1))
+    return cols
+
+
+def test_sql_u_the_registry_migration_defines_the_columns_the_registry_read_uses():
+    cols = _migration_columns("asset_registry")
+    assert {"asset_id", "edge_id", "observed_edge_id"} <= cols
+    sql = cd.universe_sql("asset_registry")
+    words = set(re.findall(r"[a-z_]+", re.sub(r"'[^']*'", "", sql)))
+    used = words - _SQL_WORDS - {"asset_registry"}
+    assert used == {"asset_id", "edge_id", "observed_edge_id"}  # a new column must be added here and checked
+    assert used <= cols, sorted(used - cols)
+
+
+def test_sql_u_the_other_universe_reads_use_only_asset_id_and_their_table_names():
+    for table, _ in cd.UNIVERSE_TABLES:
+        if table == "asset_registry":
+            continue
+        words = set(re.findall(r"[a-z_]+", re.sub(r"'[^']*'", "", cd.universe_sql(table))))
+        assert words - _SQL_WORDS - {table} == {"asset_id"}, table
