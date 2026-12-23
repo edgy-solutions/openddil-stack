@@ -6,7 +6,8 @@
 #
 # Usage:
 #   docker compose up -d
-#   docker compose logs -f atlas-init   # watch schema bootstrap
+#   docker compose logs -f atlas-init   # watch schema bootstrap; if it fails,
+#                                       # electric is not started
 #   docker compose down -v              # tear down + delete volumes
 # =============================================================================
 
@@ -45,6 +46,9 @@ services:
   # Atlas — Declarative Schema Init (one-shot)
   # ---------------------------------------------------------------------------
   # Applies the desired-state schema to Postgres on startup, then exits.
+  # The services that read the tables (electric) do not start until this step
+  # has ended well (exit code 0). If it fails, the start stops there and
+  # `docker compose up` reports that the dependency failed to complete.
   # Re-run with:  docker compose run --rm atlas-init
   atlas-init:
     image: arigaio/atlas:latest
@@ -175,6 +179,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      atlas-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 # =============================================================================

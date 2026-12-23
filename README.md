@@ -47,7 +47,9 @@ In a DDIL environment, we cannot wait for sensor data to travel to Central Comma
 # Start all services
 docker compose up -d
 
-# Watch Atlas apply the schema on first boot
+# Watch Atlas apply the schema on first boot. The services that read the
+# tables wait for this step; if it fails, `docker compose up` reports that
+# the dependency failed to complete and they do not start.
 docker compose logs -f atlas-init
 
 # Apply ElectricSQL publication (one-time, after Atlas completes)
@@ -63,7 +65,14 @@ docker compose down -v
 
 While `docker compose` is used for local development and testing, **Helm** is the standard for multi-cluster staging and production deployments.
 
-The unified Helm chart for deploying the OpenDDIL node infrastructure is located at `helm/openddil-node/`. This chart manages the deployment of our services (like the Restate Projector) and automatically applies schema contracts via init containers.
+This repository keeps two Helm templates for the OpenDDIL node infrastructure under `helm/openddil-node/`. They describe a deployment of our services (like the Restate Projector) with an init container meant to apply the schema. They are not a chart that installs today:
+
+> **This folder cannot be installed as it stands.** It holds two templates and
+> no `Chart.yaml`, so the command below ends with `Chart.yaml file is missing`.
+> Its init container also applies `schema/schema.hcl` with the tool's `latest`
+> tag, which is not how the migrations under `schema/migrations/` are applied.
+> Whether the folder is mended or removed is not decided yet. The chart that
+> deployments install lives in the chart repository.
 
 ```bash
 # Install or upgrade the OpenDDIL node via Helm
@@ -130,7 +139,7 @@ Each repo in the OpenDDIL polyrepo includes these files for AI assistant context
 ## Repository Structure
 
 ```
-openddil-stack/          ← You are here (HQ infra & unified Helm chart at helm/openddil-node/)
+openddil-stack/          ← You are here (HQ infra; two Helm templates at helm/openddil-node/, not an installable chart)
 openddil-contracts/      ← Protobuf event schemas
 openddil-edge-dotnet/    ← .NET Edge SDK (Outbox + Relay)
 openddil-edge-python/    ← Python Edge SDK (Outbox + Relay)
