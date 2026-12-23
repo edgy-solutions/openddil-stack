@@ -115,9 +115,11 @@ def _kube(responses, calls):
     return cl.Kube("ctx-a", "ns-a", "pod-0", "openddil", run=run)
 
 
-def _store(counts=None, policy=(1, 0), after=None, have_cols=None, written=None):
+def _store(counts=None, policy=(1, 0), after=None, have_cols=None, written=None, keys=None):
     """counts: rows refused per table before the write; after: per table once
-    the clear has run (default none); written: rows each clear batch reports."""
+    the clear has run (default none); written: rows each clear batch reports;
+    keys: per table the refused primary keys the dry run's listing reads
+    (default: counts[t] single keys k000, k001, ...)."""
     state = {"cleared": False}
     have = [t for t, _ in cl.TABLES] if have_cols is None else have_cols
 
@@ -132,6 +134,16 @@ def _store(counts=None, policy=(1, 0), after=None, have_cols=None, written=None)
             t = re.search(r'FROM "(\w+)"', sql).group(1)
             src = (after or {}) if state["cleared"] else (counts or {})
             return _cp(f"{src.get(t, 0)}\n")
+        if sql.startswith("SELECT json_build_array("):
+            t = re.search(r'FROM "(\w+)" WHERE', sql).group(1)
+            rows = (keys or {}).get(t)
+            if rows is None:
+                rows = [[f"k{i:03d}"] for i in range((counts or {}).get(t, 0))]
+            m = re.search(r"AND \(.*?\) > \((.*)\) ORDER BY", sql)
+            if m:
+                rows = [r for r in rows if r > re.findall(r"'([^']*)'", m.group(1))]
+            n = int(re.search(r"LIMIT (\d+)$", sql).group(1))
+            return _cp("".join(json.dumps(r) + "\n" for r in sorted(rows)[:n]))
         if sql.startswith("WITH b AS"):
             state["cleared"] = True
             t = re.search(r'FROM "(\w+)" WHERE', sql).group(1)
@@ -153,11 +165,87 @@ def test_dry_run_writes_nothing_and_prints_counts_and_total():
     out, err = io.StringIO(), io.StringIO()
     assert cl.step_dry_run(kube, out, err) == 0
     lines = out.getvalue().splitlines()
-    assert lines[0] == "inventory_items\t12"
+    assert "inventory_items\t12" in lines
     assert "asset_fielding\t3" in lines and lines[-1] == "total\t15"
-    assert len(lines) == 18
+    assert len([l for l in lines if not l.startswith("row\t")]) == 18
     assert not _updates(calls)
     assert err.getvalue() == ""
+
+
+def _dry(store, size=cl.BATCH_SIZE):
+    calls, out, err = [], io.StringIO(), io.StringIO()
+    rc = cl.step_dry_run(_kube(store, calls), out, err, size)
+    return rc, out.getvalue().splitlines(), err.getvalue(), calls
+
+
+def test_dry_run_lists_each_refused_row_before_its_table_count():
+    rc, lines, err, calls = _dry(_store(counts={"inventory_items": 3}))
+    assert rc == 0 and err == ""
+    i = lines.index("inventory_items\t3")
+    assert lines[i - 3:i] == [f'row\tinventory_items\t["k{n:03d}"]' for n in range(3)]
+    assert lines[-1] == "total\t3"
+    assert sum(l.startswith("row\t") for l in lines) == 3
+    assert not _updates(calls)
+
+
+def test_dry_run_prints_every_key_column_of_a_composite_key():
+    t, pk = next((t, pk) for t, pk in cl.TABLES if len(pk) > 1)
+    keys = {t: [["b", "2"], ["a", "9"], ["a", "1"]]}
+    rc, lines, err, _ = _dry(_store(counts={t: 3}, keys=keys))
+    assert [l for l in lines if l.startswith("row\t")] == [
+        f'row\t{t}\t["a", "1"]', f'row\t{t}\t["a", "9"]', f'row\t{t}\t["b", "2"]']
+    assert err == ""
+
+
+def test_dry_run_prints_no_row_line_for_a_table_with_none_and_asks_once():
+    rc, lines, err, calls = _dry(_store(counts={}))
+    assert not [l for l in lines if l.startswith("row\t")]
+    listing = [c for c in calls if c[-1].startswith("SELECT json_build_array(")]
+    assert len(listing) == len(cl.TABLES)
+
+
+def test_dry_run_prints_all_rows_across_windows():
+    rc, lines, err, calls = _dry(_store(counts={"inventory_items": 11}), size=5)
+    assert [l for l in lines if l.startswith("row\t")] == [
+        f'row\tinventory_items\t["k{n:03d}"]' for n in range(11)]
+    assert err == ""
+    sqls = [c[-1] for c in calls if '"inventory_items"' in c[-1] and "json_build_array" in c[-1]]
+    assert len(sqls) == 3 and "> ('k004')" in sqls[1] and "> ('k009')" in sqls[2]
+
+
+def test_dry_run_counts_and_total_keep_their_form_with_total_last():
+    rc, lines, err, _ = _dry(_store(counts={"inventory_items": 2, "asset_fielding": 1}), size=1)
+    plain = [l for l in lines if not l.startswith("row\t")]
+    assert len(plain) == 18 and plain[-1] == "total\t3" == lines[-1]
+    assert "inventory_items\t2" in plain and "asset_fielding\t1" in plain
+
+
+def test_dry_run_listing_sql_is_read_only_and_names_only_key_columns():
+    for t, pk in cl.TABLES:
+        for after in (None, ["x"] * len(pk)):
+            sql = cl.list_batch_sql(t, pk, after, 7)
+            assert not DML.search(sql) and "FOR UPDATE" not in sql.upper()
+            assert sql.startswith("SELECT json_build_array(") and "LIMIT 7" in sql
+            named = set(re.findall(r'"(\w+)"', sql)) - {t}
+            assert named == set(pk)
+    _, _, _, calls = _dry(_store(counts={"inventory_items": 2}))
+    assert not _updates(calls)
+
+
+def test_dry_run_mismatch_goes_to_stderr_and_exit_stays_0():
+    rc, lines, err, _ = _dry(_store(counts={"inventory_items": 3},
+                                    keys={"inventory_items": [["k000"], ["k001"]]}))
+    assert rc == 0
+    assert err.count("\n") == 1 and "inventory_items" in err and "2" in err and "3" in err
+    assert "inventory_items\t3" in lines and lines[-1] == "total\t3"
+
+
+def test_main_dry_run_uses_the_batch_size_and_lists_rows(tmp_path, capsys):
+    run, calls = _runner(counts={"inventory_items": 3})
+    assert cl.main(["--dry-run", "--batch-size", "2", "--helm-dir", str(_helm(tmp_path))] + ARGS, run=run) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert sum(l.startswith("row\t") for l in out) == 3 and out[-1] == "total\t3"
+    assert any("LIMIT 2" in c[-1] for c in calls[1:])
 
 
 def test_dry_run_under_a_two_dimension_declaration_still_prints_counts():
@@ -395,6 +483,7 @@ def test_docstring_names_the_cost_and_the_person_confirming():
     doc = " ".join(SCRIPT.read_text(encoding="utf-8").split())
     assert "shape update" in doc and "never runs in a helm hook" in doc
     assert "nation columns" in doc and "A person confirms" in doc
+    assert "row<TAB>table<TAB>primary key as a JSON array" in doc
     assert b"\r" not in SCRIPT.read_bytes()
 
 
@@ -508,3 +597,13 @@ def test_pg_update_before_label_policy_held_is_refused_again():
         assert rows["n_" + t] == rows["after_" + t] == [["2"]]
     assert sorted(r for r in rows["r"] if r[1] == "label_body_absent") == [
         [t, "label_body_absent", "", "2"] for t in sorted(PK)]
+
+
+@requires_pg
+def test_pg_dry_run_lists_the_refused_rows_and_changes_nothing():
+    listing = [lbv._tag("l_" + t, "(SELECT coalesce(string_agg(k::text, ';'), '') FROM (%s) q(k))"
+                        % cl.list_batch_sql(t, pk, None, 5)) for t, pk in PK.items()]
+    rows = lbv._run("\n".join(_fixture() + _snap("before") + listing + _snap("after")))
+    for t in PK:
+        assert rows["l_" + t] == [['["nb1"];["nb2"]']], t
+        assert rows["before_" + t] == rows["after_" + t]

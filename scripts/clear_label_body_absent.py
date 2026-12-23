@@ -17,8 +17,11 @@ a helm hook.
 
 TWO INVOCATIONS, NEVER ONE
     python scripts/clear_label_body_absent.py --dry-run --helm-dir ../openddil-helm -n NS --pod POD
-        reads only. Prints, per table, the rows a write would clear
-        (table<TAB>count, then total<TAB>n). Writes nothing.
+        reads only. Prints, per table, one line per row a write would clear
+        (row<TAB>table<TAB>primary key as a JSON array; only the key columns
+        are read), then that table's table<TAB>count line, and last
+        total<TAB>n. Writes nothing. A table whose row lines and count differ
+        (rows changed between the two reads) is named on stderr.
     python scripts/clear_label_body_absent.py --write --expect N --helm-dir ../openddil-helm -n NS --pod POD
         writes. N is the total the dry-run printed and a person confirmed.
         Exactly one of --dry-run and --write is required; --expect is required
@@ -120,6 +123,45 @@ def clear_batch_sql(table: str, pk: tuple[str, ...], after: list | None,
     )
 
 
+def list_batch_sql(table: str, pk: tuple[str, ...], after: list | None,
+                   size: int = BATCH_SIZE) -> str:
+    """The dry run's window: the next `size` refused rows after the key `after`,
+    in primary-key order, one primary key per row as a JSON array. Read-only:
+    only the key columns, no UPDATE, no lock clause. Same predicate and keyset
+    comparison as clear_batch_sql."""
+    if after is not None and len(after) != len(pk):
+        raise ValueError("resume key does not match the primary key")
+    cols = ", ".join(ident(c) for c in pk)
+    keyset = ""
+    if after is not None:
+        keyset = f" AND ({cols}) > ({', '.join(lit(v) for v in after)})"
+    return (f"SELECT json_build_array({cols}) FROM {ident(table)} "
+            f"WHERE {PREDICATE}{keyset} ORDER BY {cols} LIMIT {int(size)}")
+
+
+def list_refused(kube: Kube, table: str, pk: tuple[str, ...],
+                 size: int = BATCH_SIZE) -> list[list]:
+    """Every refused primary key of `table`, in order, `size` rows per read."""
+    keys: list[list] = []
+    after = None
+    while True:
+        window = []
+        for line in kube.psql(list_batch_sql(table, pk, after, size)).splitlines():
+            if not line.strip():
+                continue
+            try:
+                key = json.loads(line)
+            except ValueError:
+                key = None
+            if not isinstance(key, list) or len(key) != len(pk):
+                raise Refusal(f"unexpected key row: {line[:200]!r}")
+            window.append(key)
+        keys += window
+        if len(window) < size:
+            return keys
+        after = window[-1]
+
+
 def plan_clear(runner_rows, table: str, pk: tuple[str, ...], size: int = BATCH_SIZE,
                log=lambda s: None) -> tuple[int, int]:
     """Keyset loop: batches until a window comes back short. Returns (batches
@@ -166,13 +208,21 @@ def count_all(kube: Kube) -> list[tuple[str, int]]:
     return [(t, int(kube.psql(count_sql(t)).strip())) for t, _ in TABLES]
 
 
-def step_dry_run(kube: Kube, out=None, err=None) -> int:
+def step_dry_run(kube: Kube, out=None, err=None, size: int = BATCH_SIZE) -> int:
     out, err = out or sys.stdout, err or sys.stderr
     bf.check_ready(kube, need_policy=False)
-    counts = count_all(kube)
-    for t, n in counts:
+    total = 0
+    for t, pk in TABLES:
+        keys = list_refused(kube, t, pk, size)
+        for key in keys:
+            out.write(f"row\t{t}\t{json.dumps(key)}\n")
+        n = int(kube.psql(count_sql(t)).strip())
         out.write(f"{t}\t{n}\n")
-    out.write(f"total\t{sum(n for _, n in counts)}\n")
+        total += n
+        if len(keys) != n:
+            err.write(f"{t}: listed {len(keys)} rows but counted {n}; "
+                      "rows changed between the two reads\n")
+    out.write(f"total\t{total}\n")
     why = read_policy(kube)
     if why:
         err.write(f"a write would be refused: {why}\n")
@@ -220,7 +270,7 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true",
-                      help="read-only: rows per table a write would clear")
+                      help="read-only: the rows, then the count, per table a write would clear")
     mode.add_argument("--write", action="store_true",
                       help="clear the rows; needs --expect")
     ap.add_argument("--expect", type=int, help="the total the dry-run printed (with --write)")
@@ -246,7 +296,7 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             raise Refusal(f"--context {args.context} is not the asserted context {ctx}")
         kube = Kube(ctx, args.namespace, args.pod, args.db, args.user, run=run)
         if args.dry_run:
-            return step_dry_run(kube)
+            return step_dry_run(kube, size=args.batch_size)
         return step_write(kube, args.expect, args.batch_size)
     except Refusal as r:
         print(f"REFUSED: {r.reason}", file=sys.stderr)
