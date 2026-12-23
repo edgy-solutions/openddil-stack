@@ -12,10 +12,6 @@ NOT COMPARED: column defaults, indexes, check constraints, foreign keys,
 functions, triggers, and view bodies. (The description file declares no
 function, so there is nothing on that side to compare.)
 
-KNOWN GAP: the migrations make the table asset_registry and the description
-file does not declare it. One test pins that, so it fails when the gap is
-closed and when any other table goes missing.
-
 What runs where:
   * The parser and `differences` tests need nothing and run with no DSN.
   * The catalog tests run only when OPENDDIL_TEST_PG_DSN is set and psql is on
@@ -236,7 +232,9 @@ def _parsed() -> dict:
 
 def test_parser_reads_the_real_file():
     side = _parsed()
-    assert len(side["tables"]) == 30
+    opened = re.findall(r'(?m)^table "([^"]+)" \{', HCL.read_text(encoding="utf-8"))
+    assert len(opened) == len(set(opened))
+    assert sorted(side["tables"]) == sorted(opened)
     assert sorted(side["views"]) == ["asset_lifecycle_summary", "effector_launcher_counts"]
     for t in ROLLUPS:
         cols = side["tables"][t]["columns"]
@@ -469,25 +467,58 @@ def _catalog_side() -> dict:
     return {"tables": tables, "views": views}
 
 
-KNOWN_GAP_TABLES = {"asset_registry"}
-
-
 @requires_pg
-def test_description_file_equals_the_migrations_except_the_known_gap():
-    file_side = _parsed()
-    catalog = _catalog_side()
-    found = [s for s in differences(file_side, catalog)
-             if not any(s == "table %s is only in the migrations" % t for t in KNOWN_GAP_TABLES)]
+def test_description_file_equals_the_migrations():
+    found = differences(_parsed(), _catalog_side())
     assert not found, "the description file and the migrations differ:\n  " + "\n  ".join(found)
 
 
+# ---------------------------------------------------------------------------
+# Plants: the real file's text, changed in memory, through the same parser
+# ---------------------------------------------------------------------------
+
+def _plant(table: str, old: str, new: str) -> dict:
+    """parse_description of the real file's text with `old` replaced by `new`
+    inside the block of `table`. Fails if the table header, or `old` inside the
+    block, is not in the file exactly once, so a later edit of the file cannot
+    turn a plant into a no-op."""
+    text = HCL.read_text(encoding="utf-8")
+    header = 'table "%s" {\n' % table
+    assert text.count(header) == 1, "plant: %r is in the file %d times, wanted once" % (header, text.count(header))
+    start = text.index(header)
+    end = text.index("\n}\n", start) + 3
+    block = text[start:end]
+    assert block.count(old) == 1, "plant: %r is in table %s %d times, wanted once" % (old, table, block.count(old))
+    assert old != new
+    return parse_description(text[:start] + block.replace(old, new) + text[end:])
+
+
+_SERIAL = 'column "serial" {\n    type = text\n    null = true\n  }'
+
+
+def _assert_one_line(planted: dict, *must_name: str) -> None:
+    found = differences(planted, _catalog_side())
+    assert len(found) == 1, "wanted exactly one difference, got:\n  " + "\n  ".join(found)
+    for word in must_name:
+        assert word in found[0], (word, found[0])
+
+
 @requires_pg
-def test_known_gap_asset_registry_is_in_the_migrations_and_not_in_the_file():
-    # KNOWN GAP: the file should declare asset_registry, as the migrations
-    # make it. Today it does not. When the table is added to the file this test
-    # fails, and the pin is removed; it also fails if any other table is only
-    # in the migrations.
-    file_side = _parsed()
-    catalog = _catalog_side()
-    only_in_migrations = set(catalog["tables"]) - set(file_side["tables"])
-    assert only_in_migrations == {"asset_registry"}
+def test_plant_column_type_changed_in_the_file():
+    planted = _plant("asset_declaration", _SERIAL, _SERIAL.replace("type = text", "type = boolean"))
+    _assert_one_line(planted, "asset_declaration.serial", "type")
+
+
+@requires_pg
+def test_plant_column_null_rule_changed_in_the_file():
+    planted = _plant("asset_declaration", _SERIAL, _SERIAL.replace("null = true", "null = false"))
+    _assert_one_line(planted, "asset_declaration.serial", "null")
+
+
+@requires_pg
+def test_plant_primary_key_column_dropped_in_the_file():
+    # Dropping one of the two key columns (not reordering): the comparison is
+    # order-sensitive, but a drop is the plainer break and changes the length.
+    planted = _plant("parts_availability",
+                     "columns = [column.site, column.part_ref]", "columns = [column.site]")
+    _assert_one_line(planted, "primary key of parts_availability", "part_ref")

@@ -3081,3 +3081,100 @@ table "label_refusal" {
     columns = [column.table_name, column.reason, column.dimension]
   }
 }
+
+# -----------------------------------------------------------------------------
+# asset_registry — canonical asset -> edge -> region lineage (ADR-0028)
+# -----------------------------------------------------------------------------
+# Created by 20260604202813; releasability pair added by 20260906000000;
+# platform_variant added by 20261006010000. The registry never overrides a
+# static assignment: it flags, in divergent, when the observed edge disagrees.
+# -----------------------------------------------------------------------------
+table "asset_registry" {
+  schema = schema.public
+
+  column "asset_id" {
+    type = text
+    null = false
+  }
+
+  column "edge_id" {
+    type = text
+    null = false
+  }
+
+  column "region_id" {
+    type = text
+    null = false
+  }
+
+  column "assignment_source" {
+    type = text
+    null = false
+  }
+
+  column "assigned_at" {
+    type = timestamptz
+    null = false
+    default = sql("now()")
+  }
+
+  column "assigned_by" {
+    type = text
+    null = true
+  }
+
+  column "last_observed_at" {
+    type = timestamptz
+    null = true
+  }
+
+  column "observed_edge_id" {
+    type = text
+    null = true
+  }
+
+  column "divergent" {
+    type = boolean
+    null = false
+    default = false
+  }
+
+  # Releasability pair (20260906000000), nullable like the other tables.
+  column "originator_nation" {
+    type = text
+    null = true
+  }
+
+  column "releasable_to" {
+    type = sql("text[]")
+    null = true
+  }
+
+  column "platform_variant" {
+    type = text
+    null = false
+    default = ""
+  }
+
+  primary_key {
+    columns = [column.asset_id]
+  }
+
+  # Partial: divergent = true is the exception, not the rule.
+  index "idx_asset_registry_divergent" {
+    columns = [column.divergent]
+    where   = "divergent"
+  }
+
+  index "idx_asset_registry_edge_id" {
+    columns = [column.edge_id]
+  }
+
+  index "idx_asset_registry_region_id" {
+    columns = [column.region_id]
+  }
+
+  check "asset_registry_assignment_source_check" {
+    expr = "assignment_source IN ('static', 'connection', 'position', 'unspecified')"
+  }
+}
