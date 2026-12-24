@@ -559,3 +559,131 @@ def test_withheld_row_with_only_its_key_and_body_reads_back_the_defaults():
 def test_withheld_same_three_key_values_twice_are_refused_by_the_primary_key():
     err = _refused([_withheld_insert(), _withheld_insert()])
     assert 'constraint "indicators_withheld_pkey"' in err, err
+
+
+# ---------------------------------------------------------------------------
+# What the withheld table refuses
+#
+# It has no CHECK. Beyond its primary key, the only rows it refuses are those
+# with a NULL in a NOT NULL column. The last test of this section pins what
+# it stores although a reader might expect a refusal.
+# ---------------------------------------------------------------------------
+
+WITHHELD_GOOD = {
+    "body_sha256": _lit("s1"),
+    "stage": _lit("emit"),
+    "reason": _lit("r1"),
+    "indicator_id": _lit("ind-1"),
+    "detector": _lit("det-a"),
+    "asset_id": _lit("asset-a"),
+    "source": _lit("src-a"),
+    "opened_at": "'2026-12-01 10:00:00+00'",
+    "body": "'{\"k\": 1}'::jsonb",
+    "owning_tier": _lit("edge"),
+    "first_seen_at": "'2026-12-01 10:00:00+00'",
+    "last_seen_at": "'2026-12-01 10:05:00+00'",
+    "times_seen": "3",
+}
+WITHHELD_NOT_NULL = [name for name, _type, nullable, _default in WITHHELD_PINNED if nullable == "NO"]
+WITHHELD_NO_DEFAULT = [
+    name for name, _type, nullable, default in WITHHELD_PINNED if nullable == "NO" and default is None
+]
+
+
+def _withheld_row(leave_out: str | None = None, **over: str) -> str:
+    row = {**WITHHELD_GOOD, **over}
+    assert set(row) == set(WITHHELD_GOOD) == {name for name, *_ in WITHHELD_PINNED}
+    if leave_out is not None:
+        del row[leave_out]
+    return "INSERT INTO indicators_withheld (%s) VALUES (%s);" % (", ".join(row), ", ".join(row.values()))
+
+
+def _not_null_refusal(err: str, column: str) -> bool:
+    return ('null value in column "%s"' % column) in err and "violates not-null constraint" in err
+
+
+def test_withheld_table_has_no_check_in_either_description():
+    # Control: the same two readers do find the checks on the other table.
+    assert _sql_table("indicators").count("CHECK (") == 7
+    assert len(re.findall(r"^\s*check\s+\"", _hcl_block("indicators"), re.M)) == 7
+    assert "CHECK" not in _sql_table("indicators_withheld")
+    assert not re.search(r"^\s*check\b", _hcl_block("indicators_withheld"), re.M)
+    assert "foreign_key" not in _hcl_block("indicators_withheld")
+    assert "REFERENCES" not in _sql_table("indicators_withheld")
+
+
+def test_withheld_not_null_and_no_default_lists_are_the_ones_the_cases_below_cover():
+    assert len(WITHHELD_NOT_NULL) == 12 and "opened_at" not in WITHHELD_NOT_NULL
+    assert WITHHELD_NO_DEFAULT == ["body_sha256", "stage", "reason", "body"]
+
+
+@requires_pg
+def test_withheld_table_has_one_constraint_and_it_is_the_primary_key():
+    q = (
+        "INSERT INTO t_result SELECT %s, conname || '|' || contype::text FROM pg_constraint "
+        "WHERE conrelid = %s::regclass ORDER BY conname;"
+    )
+    r = _run([
+        q % (_lit("w"), _lit("public.indicators_withheld")),
+        q % (_lit("i"), _lit("public.indicators")),
+    ])
+    assert r["w"] == ["indicators_withheld_pkey|p"]
+    # Control: the same query finds the other table's seven checks and its key.
+    assert sorted(v.rpartition("|")[2] for v in r["i"]) == ["c"] * 7 + ["p"]
+
+
+@requires_pg
+def test_withheld_full_row_is_stored_and_reads_back():
+    r = _run([
+        _withheld_row(),
+        "INSERT INTO t_result SELECT 'row', to_jsonb(t)::text FROM indicators_withheld t;",
+    ])
+    row = json.loads(r["row"][0])
+    assert (row["body_sha256"], row["stage"], row["reason"]) == ("s1", "emit", "r1")
+    assert (row["indicator_id"], row["detector"], row["asset_id"], row["source"]) == (
+        "ind-1", "det-a", "asset-a", "src-a")
+    assert row["body"] == {"k": 1} and row["owning_tier"] == "edge" and row["times_seen"] == 3
+    assert row["opened_at"] is not None and row["first_seen_at"] != row["last_seen_at"]
+
+
+@requires_pg
+@pytest.mark.parametrize("column", WITHHELD_NOT_NULL)
+def test_withheld_null_in_a_not_null_column_is_refused(column):
+    err = _refused([_withheld_row(**{column: "NULL"})])
+    assert _not_null_refusal(err, column), err
+
+
+@requires_pg
+@pytest.mark.parametrize("column", WITHHELD_NO_DEFAULT)
+def test_withheld_row_that_leaves_out_a_column_with_no_default_is_refused(column):
+    err = _refused([_withheld_row(leave_out=column)])
+    assert _not_null_refusal(err, column), err
+
+
+@requires_pg
+def test_withheld_null_opened_at_is_stored():
+    r = _run([
+        _withheld_row(opened_at="NULL"),
+        "INSERT INTO t_result SELECT 'n', count(*)::text FROM indicators_withheld WHERE opened_at IS NULL;",
+    ])
+    assert r["n"] == ["1"]
+
+
+@requires_pg
+def test_withheld_stores_rows_that_no_rule_refuses():
+    """Today's behaviour, pinned and not endorsed: the table has no CHECK, so
+    an empty key string, a times_seen of zero or below, and a last seen
+    before the first seen are all stored."""
+    r = _run([
+        _withheld_row(body_sha256=_lit(""), stage=_lit(""), reason=_lit("")),
+        _withheld_row(body_sha256=_lit("s2"), times_seen="0"),
+        _withheld_row(body_sha256=_lit("s3"), times_seen="-4"),
+        _withheld_row(body_sha256=_lit("s4"), first_seen_at="'2026-12-02 00:00:00+00'",
+                      last_seen_at="'2026-12-01 00:00:00+00'"),
+        _withheld_row(body_sha256=_lit("s5"), body="'null'::jsonb"),
+        "INSERT INTO t_result SELECT 'n', count(*)::text FROM indicators_withheld;",
+        "INSERT INTO t_result SELECT 'seen', string_agg(times_seen::text, ',' ORDER BY body_sha256) "
+        "FROM indicators_withheld;",
+    ])
+    assert r["n"] == ["5"]
+    assert r["seen"] == ["3,0,-4,3,3"]
