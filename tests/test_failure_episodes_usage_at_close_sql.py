@@ -238,8 +238,9 @@ def _old_values(episode_id: str, body: str = "aa") -> str:
 
 
 def _old_insert(episode_id: str, body: str = "aa") -> str:
-    """The writer's statement as it is for a record with neither key: it names
-    neither new column, and the first write wins."""
+    """A statement in the writer's form for a record with neither key, written
+    out here: it names neither new column, and its conflict clause keeps the
+    row that is already there."""
     return (
         "INSERT INTO failure_episodes (%s) VALUES %s ON CONFLICT (episode_id, detected_at) DO NOTHING;"
         % (OLD_COLUMNS, _old_values(episode_id, body))
@@ -363,7 +364,11 @@ def test_second_apply_fails_nothing_and_changes_nothing():
 
 
 @requires_pg
-def test_writers_that_do_not_name_the_column_work_before_and_after_and_first_write_wins():
+def test_writers_that_do_not_name_the_column_work_and_the_conflict_clause_keeps_the_first_row():
+    """This checks the database: the table's key and a DO NOTHING conflict
+    clause, in statements written out in this file. It does not run the
+    projector's writer. That the projector's own statement carries the same
+    clause is for the projector's tests to show."""
     r = _run([
         _before(),
         _old_insert("ep-none-old"),
