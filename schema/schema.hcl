@@ -2934,6 +2934,238 @@ table "failure_episodes_withheld" {
 }
 
 # -----------------------------------------------------------------------------
+# indicators -- one open-to-close span of one indicator (ADR-0053 section 1).
+# -----------------------------------------------------------------------------
+# An indicator names two records that disagree. It opens and closes like an
+# episode (ADR-0051 section 1); closed_at NULL means open, and the same
+# indicator_id with a later opened_at is a new span. Earlier spans are kept.
+# The record's left and right are stored as left_side and right_side (LEFT and
+# RIGHT are reserved words in SQL): each is the JSON object the record carries,
+# stored as given, and the two are never merged. asset_id and source: SQL NULL
+# means the record named none; at least one is named. count is how many times
+# the disagreement was seen in the span. Nothing in the store stops a writer
+# from changing a closed row, or from opening two spans of one indicator_id:
+# the writer keeps those rules.
+# -----------------------------------------------------------------------------
+table "indicators" {
+  schema = schema.public
+
+  column "indicator_id" {
+    type = text
+    null = false
+  }
+
+  column "opened_at" {
+    type = timestamptz
+    null = false
+  }
+
+  column "detector" {
+    type = text
+    null = false
+  }
+
+  column "asset_id" {
+    type = text
+    null = true
+  }
+
+  column "source" {
+    type = text
+    null = true
+  }
+
+  column "owning_tier" {
+    type = text
+    null = false
+  }
+
+  column "left_side" {
+    type = jsonb
+    null = false
+  }
+
+  column "right_side" {
+    type = jsonb
+    null = false
+  }
+
+  column "closed_at" {
+    type = timestamptz
+    null = true
+  }
+
+  column "count" {
+    type = bigint
+    null = false
+  }
+
+  column "originator_nation" {
+    type = text
+    null = false
+  }
+
+  # Required, no default.
+  column "releasable_to" {
+    type = sql("text[]")
+    null = false
+  }
+
+  # Label key and body, compiled at write by the writer. Both NULL when there
+  # is no key.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  column "body_sha256" {
+    type = text
+    null = false
+  }
+
+  column "updated_at" {
+    type = timestamptz
+    null = false
+    default = sql("now()")
+  }
+
+  primary_key {
+    columns = [column.indicator_id, column.opened_at]
+  }
+
+  index "idx_indicators_asset_id" {
+    columns = [column.asset_id]
+  }
+
+  index "idx_indicators_label_key" {
+    columns = [column.label_key]
+  }
+
+  check "indicators_label_key_form" {
+    expr = "label_key IS NULL OR label_key ~ '^lk1:[0-9a-f]{64}$'"
+  }
+
+  check "indicators_label_pair" {
+    expr = "(label_key IS NULL) = (label IS NULL)"
+  }
+
+  check "indicators_names_not_empty" {
+    expr = "indicator_id <> '' AND detector <> '' AND owning_tier <> ''"
+  }
+
+  check "indicators_subject" {
+    expr = "(asset_id IS NULL OR asset_id <> '') AND (source IS NULL OR source <> '') AND (asset_id IS NOT NULL OR source IS NOT NULL)"
+  }
+
+  check "indicators_sides_are_objects" {
+    expr = "jsonb_typeof(left_side) = 'object' AND jsonb_typeof(right_side) = 'object'"
+  }
+
+  check "indicators_count_at_least_one" {
+    expr = "count >= 1"
+  }
+
+  check "indicators_closed_not_before_opened" {
+    expr = "closed_at IS NULL OR closed_at >= opened_at"
+  }
+}
+
+# -----------------------------------------------------------------------------
+# indicators_withheld -- indicator records that were refused, kept with their
+# reason (withheld, not dropped). Never pruned. Operator-only: not published
+# and not in any read set.
+# -----------------------------------------------------------------------------
+table "indicators_withheld" {
+  schema = schema.public
+
+  column "body_sha256" {
+    type = text
+    null = false
+  }
+
+  column "stage" {
+    type = text
+    null = false
+  }
+
+  column "reason" {
+    type = text
+    null = false
+  }
+
+  column "indicator_id" {
+    type = text
+    null = false
+    default = ""
+  }
+
+  column "detector" {
+    type = text
+    null = false
+    default = ""
+  }
+
+  column "asset_id" {
+    type = text
+    null = false
+    default = ""
+  }
+
+  column "source" {
+    type = text
+    null = false
+    default = ""
+  }
+
+  column "opened_at" {
+    type = timestamptz
+    null = true
+  }
+
+  column "body" {
+    type = jsonb
+    null = false
+  }
+
+  column "owning_tier" {
+    type = text
+    null = false
+    default = ""
+  }
+
+  column "first_seen_at" {
+    type = timestamptz
+    null = false
+    default = sql("now()")
+  }
+
+  column "last_seen_at" {
+    type = timestamptz
+    null = false
+    default = sql("now()")
+  }
+
+  column "times_seen" {
+    type = bigint
+    null = false
+    default = 1
+  }
+
+  primary_key {
+    columns = [column.body_sha256, column.stage, column.reason]
+  }
+
+  index "idx_indicators_withheld_indicator_id" {
+    columns = [column.indicator_id]
+  }
+}
+
+# -----------------------------------------------------------------------------
 # label_policy -- the deployment's policy identifier (DESIGN-2026-11-06
 # section 1.1). Created empty; nothing in the store writes it. With no row
 # every label_key is NULL.
