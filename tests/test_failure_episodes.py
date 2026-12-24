@@ -22,6 +22,7 @@ WITHHELD = (
 # schema.hcl and in their own file, and not in the creating migration.
 ADDED_LATER = {
     "20261224020000_failure_episodes_condition_usage.sql": ("condition_ref", "usage_at_open"),
+    "20261224030000_failure_episodes_usage_at_close.sql": ("usage_at_close",),
 }
 FLOOR = "20261031000000"
 
