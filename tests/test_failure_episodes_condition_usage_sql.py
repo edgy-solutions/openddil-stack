@@ -312,6 +312,10 @@ def test_objects_round_trip_and_null_is_not_an_empty_object():
     assert r["k:ep-both"] == ["object/object"]
     assert r["k:ep-cond"] == ["object/SQLNULL"]
     assert r["k:ep-usage"] == ["SQLNULL/object"]
+    # Three kinds of nothing, each distinct. An empty object is an object. A
+    # stored JSON null is a value: its type is 'null' and IS NULL is false for
+    # it, so it is not in the last list. SQL NULL is the missing value: the
+    # writer named no such column, as for a record without the key.
     assert r["k:ep-empty"] == ["object/object"]
     assert r["k:ep-jnull"] == ["null/null"]
     assert r["k:ep-none"] == ["SQLNULL/SQLNULL"]

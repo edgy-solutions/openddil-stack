@@ -2805,8 +2805,11 @@ table "failure_episodes" {
   }
 
   # What the episode froze when it opened (ADR-0051 section 2): each is the
-  # JSON object the record carries under the same name, stored as given. NULL
-  # means the record carried no such key, and is never read as an empty object.
+  # JSON object the record carries under the same name, stored as given. SQL
+  # NULL is a missing value: the record carried no such key. It is never read
+  # as an empty object. A stored JSON null is a value, not a missing one (IS
+  # NULL is false for it); the projector never writes one, since it refuses a
+  # record whose key is present with the value null.
   column "condition_ref" {
     type = jsonb
     null = true

@@ -6,9 +6,20 @@
 --   usage_at_open   the usage meters read at the episode's detected_at
 --
 -- Each holds the JSON object the failure-episodes record carries under the
--- same name, stored as given. NULL means the record carried no such key:
--- nothing was frozen for that episode. NULL is never read as an empty object.
--- The store does not look inside either object.
+-- same name, stored as given. The store does not look inside either object,
+-- so a column can hold three kinds of nothing, and they stay distinct:
+--
+--   SQL NULL       a missing value: the record carried no such key, and
+--                  nothing was frozen for that episode.
+--   JSON null      a stored value, not a missing one: IS NULL is false for
+--                  it and jsonb_typeof gives 'null'.
+--   empty object   a stored object with no members. Never read as NULL.
+--
+-- The projector writes SQL NULL for a record without the key. For a record
+-- whose key is present with the value null it writes neither: it refuses the
+-- record, so no row reaches this table. A JSON null here came from another
+-- writer. A reader that asks "was anything frozen" with IS NOT NULL counts
+-- a JSON null as frozen; jsonb_typeof(...) = 'object' does not.
 --
 -- Both columns are nullable with no default, so adding them is a
 -- metadata-only change: the table is not rewritten, and rows written before
