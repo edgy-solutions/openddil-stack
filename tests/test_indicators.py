@@ -154,6 +154,51 @@ def test_each_constraint_is_named_in_the_migration_and_in_schema_hcl():
     assert len(re.findall(r"^  check ", block, re.M)) == 7
 
 
+def _sql_column_facts(name: str) -> dict[str, tuple[str, bool, str | None]]:
+    """Column -> (type, nullable, default) as the migration gives them."""
+    out = {}
+    for col, rest in re.findall(r'^  "(\w+)" ([^\n]*)', _sql_table(name), re.M):
+        rest = rest.rstrip(",")
+        default = re.search(r" DEFAULT (\S+)$", rest)
+        out[col] = (rest.split(" ")[0], " NOT NULL" not in rest, default.group(1) if default else None)
+    return out
+
+
+def _hcl_column_facts(name: str) -> dict[str, tuple[str, bool, str | None]]:
+    """The same three facts as schema.hcl gives them, in the migration's spelling."""
+    out = {}
+    for col, body in re.findall(r'^  column "(\w+)" \{\n(.*?)\n  \}', _hcl_block(name), re.M | re.S):
+        facts = dict(re.findall(r"^\s*(type|null|default)\s*=\s*(.+?)\s*$", body, re.M))
+        assert set(facts) >= {"type", "null"}, col
+        unwrap = lambda v: re.sub(r'^sql\("(.*)"\)$', r"\1", v)
+        default = facts.get("default")
+        if default is not None:
+            default = unwrap(default)
+            if default.startswith('"'):
+                default = "'" + default[1:-1] + "'"
+        out[col] = (unwrap(facts["type"]), {"true": True, "false": False}[facts["null"]], default)
+    return out
+
+
+def test_each_column_has_the_same_type_nullability_and_default_in_both_places():
+    for name, cols in TABLES.items():
+        sql, hcl = _sql_column_facts(name), _hcl_column_facts(name)
+        assert list(sql) == list(cols) and list(hcl) == list(cols), name
+        for c in cols:
+            assert sql[c] == hcl[c], (name, c)
+    assert _sql_column_facts("indicators")["count"] == ("bigint", False, None)
+    assert _sql_column_facts("indicators_withheld")["times_seen"] == ("bigint", False, "1")
+
+
+def test_each_check_has_the_same_expression_in_both_places():
+    ddl = _sql_table("indicators")
+    block = _hcl_block("indicators")
+    for c in CONSTRAINTS:
+        sql_expr = re.search(r'CONSTRAINT "%s" CHECK \((.*)\),?$' % c, ddl, re.M).group(1)
+        hcl_expr = re.search(r'check "%s" \{\n\s*expr\s*=\s*"(.*)"\n' % c, block).group(1)
+        assert sql_expr.replace('"', "") == hcl_expr, c
+
+
 def test_migration_creates_exactly_two_tables_and_three_indexes_and_writes_no_rows():
     code = _code()
     assert re.findall(r'\bCREATE TABLE "public"\."(\w+)"', code) == ["indicators", "indicators_withheld"]
@@ -393,6 +438,17 @@ def test_good_open_row_and_good_closed_row_insert_and_each_side_reads_back_equal
 
 
 @requires_pg
+def test_a_row_with_a_label_key_and_its_label_inserts_and_reads_back():
+    key = "lk1:" + "0123456789abcdef" * 4
+    r = _run([
+        _insert(label_key=_lit(key), label=_json('{"policy": "p"}')),
+        "INSERT INTO t_result SELECT 'row', to_jsonb(t)::text FROM indicators t;",
+    ])
+    row = json.loads(r["row"][0])
+    assert row["label_key"] == key and row["label"] == {"policy": "p"}
+
+
+@requires_pg
 def test_a_row_with_only_source_and_a_row_with_both_subjects_insert():
     r = _run([
         _insert(indicator_id=_lit("ind-s"), asset_id="NULL", source=_lit("feed-1")),
@@ -424,6 +480,11 @@ REFUSED = [
     ("owning_tier_empty", dict(owning_tier="''"), "indicators_names_not_empty"),
     ("label_key_without_label", dict(label_key=_lit(LABEL_KEY)), "indicators_label_pair"),
     ("label_key_wrong_form", dict(label_key=_lit("lk1:xyz"), label="'{}'::jsonb"), "indicators_label_key_form"),
+    ("label_key_one_digit_too_long", dict(label_key=_lit(LABEL_KEY + "0"), label="'{}'::jsonb"), "indicators_label_key_form"),
+    ("label_key_one_digit_too_short", dict(label_key=_lit(LABEL_KEY[:-1]), label="'{}'::jsonb"), "indicators_label_key_form"),
+    ("label_key_upper_case", dict(label_key=_lit("lk1:" + "A" * 64), label="'{}'::jsonb"), "indicators_label_key_form"),
+    ("label_key_text_before_it", dict(label_key=_lit("x" + LABEL_KEY), label="'{}'::jsonb"), "indicators_label_key_form"),
+    ("label_without_label_key", dict(label="'{}'::jsonb"), "indicators_label_pair"),
 ]
 
 
