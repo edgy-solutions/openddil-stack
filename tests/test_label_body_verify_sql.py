@@ -105,7 +105,7 @@ DECLS = _load(LK2_VECTORS)["declarations"]
 
 def test_migration_sorts_after_the_compat_migration_and_is_in_atlas_sum():
     assert MIGRATION.name > PREVIOUS.name
-    assert max(p.name for p in MIGRATIONS.glob("*.sql")) == MIGRATION.name
+    # Later migrations may follow (20261212000000 puts the trigger on failure_episodes).
     sum_lines = (MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
     assert any(x.startswith(MIGRATION.name + " h1:") for x in sum_lines)
 

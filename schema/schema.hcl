@@ -624,6 +624,29 @@ table "telemetry_latest_state" {
     null = true
   }
 
+  # ADR-0052: the two states as last observed; NULL means not observed and is
+  # never read as false; each _at is when that value was observed; neither
+  # feeds posture_status.
+  column "emitting" {
+    type = boolean
+    null = true
+  }
+
+  column "emitting_at" {
+    type = timestamptz
+    null = true
+  }
+
+  column "launcher_raised" {
+    type = boolean
+    null = true
+  }
+
+  column "launcher_raised_at" {
+    type = timestamptz
+    null = true
+  }
+
   # Which part of its platform the record describes, declared by the
   # boundary mapper (AssetIdentity.subsystem; enum name as text). NULL = not
   # declared = the platform itself (ADR-0047).
