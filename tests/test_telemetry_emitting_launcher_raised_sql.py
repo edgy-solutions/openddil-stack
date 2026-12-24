@@ -3,8 +3,9 @@ Tests for schema/migrations/20261224010000_telemetry_emitting_launcher_raised.sq
 and the matching telemetry_latest_state block in schema/schema.hcl.
 
 Without a database: the file's shape (its own transaction and timeouts, four
-nullable columns with no default, nothing else touched), that it sorts after
-every other migration, and that schema.hcl declares the same four columns.
+nullable columns with no default, nothing else touched), that the checksum
+file lists it after every earlier file, and that schema.hcl declares the same
+four columns.
 
 With a database: a row written before the migration keeps its values and reads
 NULL in all four columns, true, false and NULL each round-trip, a second apply
@@ -17,8 +18,8 @@ BEGIN ... ROLLBACK (the files' own BEGIN; and COMMIT; lines removed), so the
 database must hold none of the stack's tables to begin with, and nothing is
 left behind.
 
-The helpers are copied from tests/test_link_status_view_columns_sql.py, not
-imported. Standard library plus pytest only.
+The database helpers are local to this file, not imported. Standard library
+plus pytest only.
 """
 from __future__ import annotations
 
@@ -96,10 +97,16 @@ def test_migration_touches_only_telemetry_latest_state_and_writes_no_rows():
     assert len(re.findall(r"\bALTER TABLE\b", code, re.I)) == 1
 
 
-def test_migration_sorts_after_every_other_migration():
-    others = [p.name for p in MIGRATIONS.glob("*.sql") if p.name != MIGRATION.name]
-    assert others
-    assert all(MIGRATION.name > n for n in others)
+def test_migration_is_in_atlas_sum_after_every_earlier_file():
+    """Later migrations may follow this one, so nothing here says it is the
+    newest. What holds for good: the checksum file lists it, and every
+    file listed before it sorts before it."""
+    lines = (MIGRATIONS / "atlas.sum").read_text(encoding="utf-8").splitlines()
+    names = [x.split(" ", 1)[0] for x in lines[1:] if x.strip()]
+    assert MIGRATION.name in names
+    before = names[: names.index(MIGRATION.name)]
+    assert before
+    assert all(n < MIGRATION.name for n in before)
 
 
 def _hcl_table_block() -> str:
