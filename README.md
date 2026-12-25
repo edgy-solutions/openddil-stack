@@ -22,7 +22,7 @@ graph LR
 
     SI -- "raw-sensor-stream\n(Protobuf)" --> RP
     RP -- "consume" --> FA -- "tactical-events\n(Protobuf)" --> RP
-    RP -- "consume" --> RS -- "exactly-once\napply" --> PG
+    RP -- "consume" --> RS -- "apply" --> PG
     PG -- "sync" --> EL -- "read-path" --> RC
     OB -- "flush" --> RP
 ```
@@ -134,7 +134,7 @@ openddil-stack/          ← You are here (HQ infra & unified Helm chart at helm
 openddil-contracts/      ← Protobuf event schemas
 openddil-edge-dotnet/    ← .NET Edge SDK (Outbox + Relay)
 openddil-edge-python/    ← Python Edge SDK (Outbox + Relay)
-openddil-hq/             ← Python HQ SDK (Restate exactly-once processor)
+openddil-hq/             ← Python HQ SDK (Restate processor)
 openddil-regional-stack/ ← Regional Hub infrastructure
 openddil-sensor-ingest/  ← Sensor Ingestion Gateway (Phase 7.1)
 openddil-tactical-agents/← Faust Autonomous Agents & Local Read Projector (Phase 7.2)

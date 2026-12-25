@@ -13,7 +13,7 @@ It replaces legacy database replication with durable, intent-based sync.
 ## Architecture
 - Read Path: ElectricSQL syncs Postgres → local SQLite read-cache on Edge nodes.
 - Write Path: Edge nodes spool events to a local SQLite Outbox, flush to Redpanda when connected.
-- Processing: Restate consumes events from Redpanda and applies them to Postgres (exactly-once).
+- Processing: Restate consumes events from Redpanda and applies them to Postgres. Delivery is at least once.
 - Contracts: Protobufs for payload compression and cross-language support (see openddil-contracts repo).
 
 ## Key Files
@@ -28,7 +28,7 @@ It replaces legacy database replication with durable, intent-based sync.
 - PostgreSQL 16 (wal_level=logical)
 - Atlas (arigaio/atlas) — declarative schema-as-code
 - Redpanda (Kafka-compatible, no Zookeeper)
-- Restate (durable, exactly-once event processing)
+- Restate (durable event processing, at-least-once delivery)
 - ElectricSQL (read-path sync via HTTP Shape API)
 - Protobufs (event contract serialization, defined in openddil-contracts)
 - Docker Compose

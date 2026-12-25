@@ -133,7 +133,7 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Restate — Durable Event Processor (exactly-once)
+  # Restate — Durable Event Processor (at-least-once delivery)
   # ---------------------------------------------------------------------------
   restate:
     image: restatedev/restate:latest

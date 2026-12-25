@@ -12,7 +12,7 @@ for the OpenDDIL DDIL-resilient CQRS framework.
 - Database: PostgreSQL 16+ (always wal_level=logical)
 - Schema Management: Atlas (declarative HCL, NOT imperative SQL migrations)
 - Message Bus: Redpanda (Kafka-compatible API, NOT Apache Kafka)
-- Event Processor: Restate (durable, exactly-once handlers)
+- Event Processor: Restate (durable handlers, at-least-once delivery)
 - Read-Path Sync: ElectricSQL (HTTP Shape API, NOT legacy ELECTRIC ENABLE DDL)
 - Contracts: Protobufs (defined in openddil-contracts, NOT in this repo)
 - Infrastructure: Docker Compose (for local dev)
