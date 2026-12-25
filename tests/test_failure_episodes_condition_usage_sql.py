@@ -132,10 +132,12 @@ def test_schema_hcl_declares_the_two_columns():
         assert "default" not in body, name
 
 
-def test_schema_hcl_places_the_two_columns_last_in_order():
+def test_schema_hcl_places_the_two_columns_directly_after_updated_at_in_order():
+    # Later files may add columns after these two, so the place is counted
+    # from updated_at, the creating file's last column, and not from the end.
     names = re.findall(r'column "(\w+)" \{', _hcl_table_block())
-    assert names[-2:] == NEW_NAMES
-    assert names[-3] == "updated_at"
+    at = names.index("updated_at")
+    assert names[at + 1:at + 3] == NEW_NAMES
     assert len(names) == len(set(names))
 
 

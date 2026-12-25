@@ -2688,8 +2688,9 @@ table "asset_fielding" {
 # failure_episodes -- closed manual-discrepancy episodes, projected at the tier
 # -----------------------------------------------------------------------------
 # ADR-0051 first slice, item 2. Carries the ADR-0029 labels and the producing
-# tier (edge_id). No task columns. A later migration adds what ADR-0051
-# section 2 freezes at open: condition_ref and usage_at_open, declared last.
+# tier (edge_id). No task columns. Later migrations add what ADR-0051
+# sections 2 and 3 store: condition_ref and usage_at_open (frozen at open),
+# then usage_at_close (read at close), declared last.
 # -----------------------------------------------------------------------------
 table "failure_episodes" {
   schema = schema.public
@@ -2816,6 +2817,13 @@ table "failure_episodes" {
   }
 
   column "usage_at_open" {
+    type = jsonb
+    null = true
+  }
+
+  # Read when the episode closed (ADR-0051 section 3). Same rules as the two
+  # above: the JSON object as given, SQL NULL for a missing value.
+  column "usage_at_close" {
     type = jsonb
     null = true
   }
