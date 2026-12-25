@@ -18,7 +18,8 @@
           "BDR",
           "CRD"
         ],
-        "owner": "nation-steward"
+        "owner": "nation-steward",
+        "widen_roles": []
       },
       {
         "name": "data_rights_holder",
@@ -28,7 +29,10 @@
           "H1",
           "H2"
         ],
-        "owner": "rights-steward"
+        "owner": "rights-steward",
+        "widen_roles": [
+          "supervisor"
+        ]
       }
     ]
   }

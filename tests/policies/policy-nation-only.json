@@ -18,7 +18,8 @@
           "BDR",
           "CRD"
         ],
-        "owner": "nation-steward"
+        "owner": "nation-steward",
+        "widen_roles": []
       }
     ]
   }

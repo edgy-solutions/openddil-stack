@@ -34,10 +34,11 @@ never a vocabulary value or any free text from a file or a row.
 
 REFUSALS (exit 3, nothing written, all found are printed):
   policy_id_reused          a held id whose file changes a dimension, a type,
-                            an owner, has_author, policy_identifier,
-                            exports_4774, review_period or supersedes, or whose
-                            declared_at is not later, or a hierarchical
-                            dimension whose existing values change order
+                            an owner, widen_roles, has_author,
+                            policy_identifier, exports_4774, review_period or
+                            supersedes, or whose declared_at is not later, or
+                            a hierarchical dimension whose existing values
+                            change order
   vocabulary_value_removed  a held vocabulary value the file no longer has
   supersedes_unknown        supersedes names an id neither held nor in the index
   no_body_id_changed        label_policy holds another id than the index's
@@ -148,7 +149,8 @@ def parse_store(text: str) -> Store:
 def file_declaration(p) -> dict:
     return {"policy_id": p.policy_id,
             "dimensions": [{"name": d.name, "type": d.type, "vocabulary": list(d.vocabulary),
-                            "has_author": d.has_author, "owner": d.owner}
+                            "has_author": d.has_author, "owner": d.owner,
+                            "widen_roles": sorted(p.widen_roles[d.name])}
                            for d in p.declaration.dimensions]}
 
 
@@ -175,6 +177,8 @@ def _compare(p, cur: dict) -> tuple[list, int, bool]:
             reused.append(f"has_author:{n}")
         if not copy and o.get("owner") != d["owner"]:
             reused.append(f"owner:{n}")
+        if not copy and o.get("widen_roles") != d["widen_roles"]:
+            reused.append(f"widen_roles:{n}")
         ov, nv = list(o.get("vocabulary", [])), d["vocabulary"]
         gone = set(ov) - set(nv)
         if gone:

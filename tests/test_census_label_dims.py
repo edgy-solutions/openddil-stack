@@ -55,7 +55,7 @@ def _policy_file(tmp_path: Path, extra_dims: list | None = None, name: str = "po
 
 
 CLEARANCE = {"name": "clearance", "type": "hierarchical", "author": False,
-             "vocabulary": ["L1", "L2"], "owner": "rights-steward"}
+             "vocabulary": ["L1", "L2"], "owner": "rights-steward", "widen_roles": []}
 
 
 @pytest.fixture

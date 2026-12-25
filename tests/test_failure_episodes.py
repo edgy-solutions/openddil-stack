@@ -147,8 +147,13 @@ LABEL_POLICY_HELD = {
     "20261203000000_label_policy_held.sql": ["CREATE TABLE label_policy_held"],
 }
 
+# Named exception, proposed in the same form (stack #12): the declaration-history migration adds the history table and nothing else the fence reports.
+ASSET_DECLARATION_HISTORY = {
+    "20261204000000_asset_declaration_history.sql": ["CREATE TABLE asset_declaration_history"],
+}
+
 # Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
-EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY, **LABEL_POLICY_HELD}
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY, **LABEL_POLICY_HELD, **ASSET_DECLARATION_HISTORY}
 
 
 def _real_texts():
