@@ -158,8 +158,14 @@ LABEL_BODY_VERIFY = {
     "20261202000000_label_body_verify.sql": ["CREATE TABLE label_refusal"],
 }
 
+# Named exception, proposed in the same form: the indicators migration adds the two indicator tables
+# (ADR-0053 section 1) and nothing else the fence reports.
+INDICATORS = {
+    "20261224040000_indicators.sql": ["CREATE TABLE indicators", "CREATE TABLE indicators_withheld"],
+}
+
 # Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
-EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY}
+EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY, **INDICATORS}
 
 
 def _real_texts():
