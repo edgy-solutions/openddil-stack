@@ -99,6 +99,24 @@ no-body id if it has a label_policy row} differs from the list's set (a store wi
 row makes the set just the policy file's id). A new dimension means a new policy id, so a
 new signature; --gate refuses this way before the gate runs (exit 3, not 4).
 
+UNDECLARED ASSETS. The census also asks which assets the store knows that have no
+asset_declaration row. U(store) is the ids in asset_registry, telemetry_latest_state and
+asset_cm_state, each read in its own read-only transaction; a table that is missing or
+cannot be read is a refusal naming it (exit 3), never "no assets". Each id in U and not in
+asset_declaration is a finding {asset_id, verdict asset_undeclared, seen_in (registry,
+telemetry, cm), registry_edge, observed_edge}; only ids, table names and the registry's edge ids
+(assigned and observed) are printed
+and written (output table undeclared_assets, with counts by seen_in). A releasability file
+row is not a declaration here. A finding is an open gap (exit 1) unless the optional fourth
+section "accepted_undeclared_assets": {"signed_by", "signed_at", "assets": [{"asset_id",
+"reason"}]} names its id (then undeclared_accepted). Exactly those keys; asset_id matches
+^[A-Za-z0-9:._-]{1,64}$ and is not repeated; reason is non-empty, at most 512 bytes; anything
+else is accepted_list_malformed (exit 3, nothing written). The section is inside the file, so
+the printed sha256 covers it, and it is bound to the list's policy ids like the others. An
+excepted id that is declared, or that this store does not know, is printed as
+exception_unused and never fails. There is no expiry date. A declared asset that states no
+dimension keeps its existing verdict only.
+
 GATE (D2, design 5.6 and 6.7). --gate, with --accepted-list, --stamp-deployment
 NAME[/CONTAINER] and --pep-deployment NAME[/CONTAINER] (each repeatable), compares
 the no-body policy id of the store (the label_policy row), of every Running pod of
@@ -129,9 +147,10 @@ the store's (body_under_store_id). Counts only; no nation, holder, key or body
 value is read. They never change the exit code.
 
 EXIT CODES: 0 every declaration is stated for every dimension or dims_not_carried_accepted; 1 some are not
-(the list names each); 3 refused, naming the source (the policy file, an
+(the list names each), or the store knows an asset with no declaration that the accepted list does not name; 3 refused, naming the source (the policy file, an
 unreadable source, asset_declaration.dims absent, --site-dims-read with no
-site_declaration.dims, a bad gate argument, a gate read that failed), and no file is
+site_declaration.dims, a bad gate argument, a gate read that failed, asset_registry,
+telemetry_latest_state or asset_cm_state missing or unreadable, an accepted_undeclared_assets section that is malformed), and no file is
 written; 4 the gate refused: no_body_id_mismatch (the files are written), or region_table_unlabelled (also written); 78 the
 cluster guard refused.
 A source that cannot be read is a refusal, never an empty list. Order: parse
@@ -205,6 +224,13 @@ ACCEPT_ALLOWED = ("asset_logistics_status", "asset_fielding", "parts_availabilit
 SOURCES = ("asset_declaration", "site_declaration", "file_assets_row",
            "file_default", "sidecar", "sim_defaults")
 READ, NOT_HERE, NO_TABLE = "read", "not at this tier", "absent table"
+
+# The asset universe of a store: table -> seen_in name. Constant names, never input.
+UNIVERSE_TABLES = (("asset_registry", "registry"), ("telemetry_latest_state", "telemetry"),
+                   ("asset_cm_state", "cm"))
+ASSET_UNDECLARED, UNDECLARED_ACCEPTED, EXCEPTION_UNUSED = "asset_undeclared", "undeclared_accepted", "exception_unused"
+ASSET_ID_RE = re.compile(r"[A-Za-z0-9:._-]{1,64}")  # the gateway's _ASSET_ID_RE
+REASON_MAX_BYTES = 512
 
 # --------------------------------------------------------------------------
 # kubectl: one function builds every argv
@@ -387,6 +413,56 @@ def read_shape(kube: ReadKube, site_dims_read: bool) -> dict:
                       "(no site_declaration table, or no dims column)")
     return {"site_table": tbl["site_declaration"],
             "site_dims_column": "dims" in cols.get("site_declaration", set())}
+
+
+def universe_sql(table: str) -> str:
+    """One SELECT for the distinct asset ids of one universe table. Columns: tag, id,
+    registry edge id, registry observed edge id (registry only). Table names come from UNIVERSE_TABLES only."""
+    if table not in dict(UNIVERSE_TABLES):
+        raise ValueError(table)
+    edge, observed = (("coalesce(edge_id::text, '')", "coalesce(observed_edge_id::text, '')")
+                      if table == "asset_registry" else ("''", "''"))
+    return (f"(SELECT 'uni', asset_id::text, {edge}, {observed} FROM {table} ORDER BY asset_id) "
+            "UNION ALL SELECT 'end', '', '', ''")
+
+
+def read_universe(kube: ReadKube) -> dict:
+    """{asset_id: {"seen_in": [...], "registry_edge": str, "observed_edge": str}} over the three tables.
+    A table that is missing or unreadable is a refusal that names it."""
+    seen: dict[str, dict] = {}
+    for table, name in UNIVERSE_TABLES:
+        try:
+            rows = store_read(kube, universe_sql(table), 4, table)
+        except Refusal as r:
+            raise Refusal(f"{table}: missing or unreadable ({clean(r.reason, 200)})")
+        for tag, aid, edge, observed in rows:
+            if tag != "uni" or not aid:
+                raise Refusal(f"{table}: unexpected result")
+            e = seen.setdefault(aid, {"seen_in": [], "registry_edge": "", "observed_edge": ""})
+            if name not in e["seen_in"]:
+                e["seen_in"].append(name)
+            if name == "registry":
+                e["registry_edge"] = edge
+                e["observed_edge"] = observed
+    return seen
+
+
+def judge_undeclared(universe: dict, declared_ids: set, excepted: frozenset) -> dict:
+    """Findings for U minus Declared, the accepted ones, and the unused exceptions."""
+    findings = []
+    for aid in sorted(set(universe) - declared_ids):
+        u = universe[aid]
+        findings.append({"asset_id": aid, "verdict": UNDECLARED_ACCEPTED if aid in excepted else ASSET_UNDECLARED,
+                         "seen_in": [n for _t, n in UNIVERSE_TABLES if n in u["seen_in"]],
+                         "registry_edge": u["registry_edge"],
+                         "observed_edge": u["observed_edge"]})
+    unused = [{"asset_id": a, "why": "declared" if a in declared_ids else "unknown_here"}
+              for a in sorted(excepted) if a in declared_ids or a not in universe]
+    return {"findings": findings, "exception_unused": unused,
+            "counts_by_seen_in": {n: sum(1 for f in findings if n in f["seen_in"])
+                                  for _t, n in UNIVERSE_TABLES},
+            "counts_by_verdict": {v: sum(1 for f in findings if f["verdict"] == v)
+                                  for v in (ASSET_UNDECLARED, UNDECLARED_ACCEPTED)}}
 
 
 def read_counts(kube: ReadKube, tables: list[str]) -> dict:
@@ -829,10 +905,34 @@ def _section_tables(body, bad: Refusal) -> list:
     return tables
 
 
+def _section_assets(body, bad: Refusal) -> frozenset:
+    """The undeclared-asset exceptions: exactly signed_by, signed_at and assets, each
+    asset exactly asset_id and reason. Returns the ids; a reason is never kept."""
+    if not isinstance(body, dict) or set(body) != {"signed_by", "signed_at", "assets"}:
+        raise bad
+    by, at, assets = body["signed_by"], body["signed_at"], body["assets"]
+    if not (isinstance(by, str) and isinstance(at, str) and isinstance(assets, list) and assets):
+        raise bad
+    ids = []
+    for a in assets:
+        if not (isinstance(a, dict) and set(a) == {"asset_id", "reason"}):
+            raise bad
+        aid, reason = a["asset_id"], a["reason"]
+        if not (isinstance(aid, str) and ASSET_ID_RE.fullmatch(aid)
+                and isinstance(reason, str) and reason.strip()
+                and len(reason.encode("utf-8")) <= REASON_MAX_BYTES):
+            raise bad
+        ids.append(aid)
+    if len(set(ids)) != len(ids):
+        raise bad
+    _check_signed(by, at, bad)
+    return frozenset(ids)
+
+
 POLICY_ID_RE = re.compile(r"urn:oid:[0-9]+(\.[0-9]+)*")
 
 
-def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, frozenset]:
+def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, frozenset, frozenset]:
     try:
         raw = pathlib.Path(path).read_bytes()
         doc = json.loads(raw.decode("utf-8"))
@@ -843,10 +943,11 @@ def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, f
                   '"policy_ids": [...]} or that and '
                   '"accepted_region_unlabelled" of the same shape, or either with '
                   '"accepted_sidecar_rule": {"signed_by", "signed_at", "rule": {"name", "nation", '
-                  '"south", "north", "west", "east", "edges"}}')
+                  '"south", "north", "west", "east", "edges"}}, or '
+                  '"accepted_undeclared_assets": {"signed_by", "signed_at", "assets": [{"asset_id", "reason"}]}')
     if not isinstance(doc, dict) or "accepted_nation_only" not in doc or \
             not set(doc) <= {"accepted_nation_only", "policy_ids", "accepted_region_unlabelled",
-                             "accepted_sidecar_rule"}:
+                             "accepted_sidecar_rule", "accepted_undeclared_assets"}:
         raise bad
     if "policy_ids" not in doc:
         raise Refusal("accepted_list_policy_ids_missing: the list names no policy ids; "
@@ -858,6 +959,8 @@ def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, f
     tables = _section_tables(doc["accepted_nation_only"], bad)
     region = _section_tables(doc["accepted_region_unlabelled"], bad) if "accepted_region_unlabelled" in doc else []
     rule = _section_rule(doc["accepted_sidecar_rule"], bad) if "accepted_sidecar_rule" in doc else None
+    excepted = (_section_assets(doc["accepted_undeclared_assets"], bad)
+                if "accepted_undeclared_assets" in doc else frozenset())
     for t in tables:
         if t not in LABELLED_TABLES:
             raise Refusal(f"accepted_list_unknown_table: {clean(t, 64)} is not a labelled table")
@@ -869,14 +972,14 @@ def _load_sections(path: str) -> tuple[frozenset, frozenset, str, dict | None, f
         if t not in REGION_TABLES:
             raise Refusal(f"accepted_list_forbidden_table: {clean(t, 64)} may not be on the region section "
                           f"(only {', '.join(REGION_TABLES)})")
-    return frozenset(tables), frozenset(region), hashlib.sha256(raw).hexdigest(), rule, frozenset(ids)
+    return frozenset(tables), frozenset(region), hashlib.sha256(raw).hexdigest(), rule, frozenset(ids), excepted
 
 
 def load_accepted_list(path: str) -> tuple[frozenset, str]:
     """(tables, file sha256) of the project owner's signed list (C-1). The signer
     is checked and never returned, printed or written. The optional region
     and sidecar rule sections are checked too, so a bad one refuses the whole list."""
-    tables, _, sha, _, _ = _load_sections(path)
+    tables, _, sha, _, _, _ = _load_sections(path)
     return tables, sha
 
 
@@ -897,6 +1000,13 @@ def load_sidecar_rule(path: str) -> dict | None:
     the list has no such section. Every check of load_accepted_list runs first.
     The signer is never returned."""
     return _load_sections(path)[3]
+
+
+def load_undeclared_exceptions(path: str) -> frozenset:
+    """The asset ids the list excepts from the undeclared-assets check, empty when the
+    list has no such section. Every check of load_accepted_list runs first. The signer
+    and the reasons are never returned."""
+    return _load_sections(path)[5]
 
 
 def rule_matches(raw, edge: str, rule: dict) -> bool:
@@ -1048,6 +1158,22 @@ def result_md(r: dict) -> str:
         lines += ["| " + " | ".join(clean(j[k]).replace("|", "/") for k in
                                     ("source", "id", "dimension", "verdict", "owner", "date")) + " |"
                   for j in r["not_stated"]]
+    ua = r.get("undeclared_assets")
+    if ua:
+        lines += ["", "## Undeclared assets", "",
+                  "Seen in: " + ", ".join(f"{n} {c}" for n, c in ua["counts_by_seen_in"].items()) + ".", ""]
+        if ua["findings"]:
+            lines += ["| asset_id | verdict | seen_in | registry_edge | observed_edge |", "|---|---|---|---|---|"]
+            lines += ["| " + " | ".join([clean(f["asset_id"], 64).replace("|", "/"), f["verdict"],
+                                         ",".join(f["seen_in"]),
+                                         clean(f["registry_edge"], 64).replace("|", "/"),
+                                         clean(f["observed_edge"], 64).replace("|", "/")]) + " |"
+                      for f in ua["findings"]]
+        else:
+            lines.append("None.")
+        if ua["exception_unused"]:
+            lines += ["", "Exceptions not used: " + ", ".join(
+                f"{clean(x['asset_id'], 64).replace('|', '/')} ({x['why']})" for x in ua["exception_unused"]) + "."]
     nb = r.get("no_body")
     if nb:
         lines += ["", "## Rows with no body, per labelled table", "",
@@ -1100,9 +1226,11 @@ def write_files(out_dir: pathlib.Path, result: dict) -> None:
 
 def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
                accepted: tuple | None = None, rule: dict | None = None,
-               policy_ids: frozenset | None = None) -> tuple[dict, int]:
+               policy_ids: frozenset | None = None,
+               excepted: frozenset = frozenset()) -> tuple[dict, int]:
     """Read, judge and print. `rule` is the accepted list's signed sidecar rule;
-    `policy_ids` its signed policy ids (None: no list, no check)."""
+    `policy_ids` its signed policy ids (None: no list, no check); `excepted` the
+    asset ids its undeclared-assets section names."""
     out = out or sys.stdout
     shape = read_shape(kube, site_dims_read)
     tables = ["asset_declaration"] + (["site_declaration"] if shape["site_table"] else [])
@@ -1110,6 +1238,7 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
     rows = store_read(kube, census_sql(shape["site_table"], site_dims_read and shape["site_dims_column"]),
                       8, "census")
     decls, excluded = store_declarations(rows)
+    universe = read_universe(kube)
     no_body = read_no_body(kube)
     legacy = read_legacy(kube)
     after = read_counts(kube, tables)
@@ -1136,10 +1265,22 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
     result = build_result(policy, sha, site_dims_read, {"state": state}, judgments, declared,
                           before, after, notes, accepted, no_body, rule, policy_ids)
 
+    ua = judge_undeclared(universe, {d["id"] for d in decls if d["source"] == "asset_declaration"}, excepted)
+    result["undeclared_assets"] = ua
+
     if not result["dimensions_checked"]:
         out.write("the policy declares no dimension besides nation: nothing to check but undeclared keys\n")
     for j in result["not_stated"]:
         out.write(line_of(j) + "\n")
+    for f in ua["findings"]:
+        out.write("\t".join(["undeclared_asset", clean(f["asset_id"], 64), f["verdict"],
+                             ",".join(f["seen_in"]), clean(f["registry_edge"], 64),
+                             clean(f["observed_edge"], 64)]) + "\n")
+    for x in ua["exception_unused"]:
+        out.write(f"undeclared_asset\t{clean(x['asset_id'], 64)}\t{EXCEPTION_UNUSED}\t{x['why']}\t-\n")
+    out.write("summary\tundeclared_assets\t" + "\t".join(
+        f"{n}={c}" for n, c in ua["counts_by_seen_in"].items()) + "\t"
+        + f"open={ua['counts_by_verdict'][ASSET_UNDECLARED]}\taccepted={ua['counts_by_verdict'][UNDECLARED_ACCEPTED]}\n")
     for s, v in result["sources"].items():
         out.write(f"summary\t{s}\t{v['state']}\tdeclarations={v['declarations']}\n")
     for t in sorted(before):
@@ -1152,7 +1293,7 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
                   f"no_body={dash(v['no_body'])}\tbody_under_store_id={dash(v['body_under_store_id'])}\n")
     out.write(f"summary\tno_body\tlabel_policy\t{no_body['label_policy']}\n")
     open_gaps = [j for j in result["not_stated"] if j["verdict"] not in (NOT_CARRIED_ACCEPTED, COVERED, RULE_ACCEPTED)]
-    return result, (EXIT_SOME if open_gaps else EXIT_OK)
+    return result, (EXIT_SOME if open_gaps or ua["counts_by_verdict"][ASSET_UNDECLARED] else EXIT_OK)
 
 
 # --------------------------------------------------------------------------
@@ -1350,8 +1491,9 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             raise Refusal(f"--context {args.context} is not the asserted context {ctx}")
         kube = ReadKube(ctx, args.namespace, args.pod, args.db, args.user, run=run)
         rule = load_sidecar_rule(args.accepted_list) if args.accepted_list else None
+        excepted = load_undeclared_exceptions(args.accepted_list) if args.accepted_list else frozenset()
         result, code = run_census(kube, policy, sha, args.site_dims_read, accepted=accepted, rule=rule,
-                                  policy_ids=list_ids)
+                                  policy_ids=list_ids, excepted=excepted)
         if accepted is not None:
             sys.stdout.write(f"summary\taccepted_list\tsha256={accepted[1]}\t"
                              f"tables={','.join(sorted(accepted[0]))}\t"

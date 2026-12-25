@@ -126,12 +126,20 @@ class Fake:
 
     def __init__(self, rows=(), deployments=(), files=None, site_table=False, site_dims_col=True,
                  asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None,
-                 nb_tables=None, nb_policy=None, nb_policy_table=None, region_cols=None):
+                 nb_tables=None, nb_policy=None, nb_policy_table=None, region_cols=None,
+                 registry=(), telemetry=(), cm=(), no_universe_table=None):
         # nb_tables: {table: {"label": bool, "rows": n, "no_body": n, "body": n}}; absent = no such table
         self.nb_tables = dict(nb_tables or {})
         self.nb_policy = nb_policy
         self.nb_policy_table = (nb_policy is not None) if nb_policy_table is None else nb_policy_table
         self.nb_sql: list[str] = []
+        # the asset universe: registry is [(asset_id, edge_id) or (asset_id, edge_id, observed_edge_id)]; telemetry and cm are [asset_id];
+        # no_universe_table names a table that is missing (the read fails, as psql would)
+        self.universe = {"asset_registry": [(r[0], r[1], r[2] if len(r) > 2 else "") for r in registry],
+                         "telemetry_latest_state": [(a, "", "") for a in telemetry],
+                         "asset_cm_state": [(a, "", "") for a in cm]}
+        self.no_universe_table = no_universe_table
+        self.universe_sql: list[str] = []
         # region_cols: {table: [columns]}; default, every region table has label_key and label
         self.region_cols = {t: ['label_key', 'label'] for t in cd.REGION_TABLES} if region_cols is None \
             else dict(region_cols)
@@ -194,6 +202,13 @@ class Fake:
                 return _cp("", 1, "region boom")
             lines = [f"rg_col\t{t}\t{c}" for t, cs in self.region_cols.items() for c in cs]
             return _cp("\n".join(lines + ["end\t\t"]) + "\n")
+        if "'uni'" in sql:
+            self.universe_sql.append(sql)
+            table = re.search(r"FROM (\w+)", sql).group(1)
+            if table == self.no_universe_table:
+                return _cp("", 1, f'ERROR: relation "{table}" does not exist')
+            lines = [f"uni\t{a}\t{e}\t{o}" for a, e, o in self.universe[table]]
+            return _cp("\n".join(lines + ["end\t\t\t"]) + "\n")
         if "'nb_tbl'" in sql or "'nb_cnt'" in sql or "'nb_pol'" in sql:
             self.nb_sql.append(sql)
             return self._nb(sql)
@@ -677,10 +692,13 @@ def test_every_store_read_runs_inside_the_wrapper_and_counts_are_their_own_trans
         assert c[-1].startswith(cd.RO_BEGIN + " ") and c[-1].endswith(" COMMIT;")
         assert c[-1].count("BEGIN") == 1 and c[-1].count("COMMIT") == 1
         assert not re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|COPY)\b", c[-1])
-    kinds = ["count" if "'count'" in c[-1] else "census" if "'asset'" in c[-1] else "shape" for c in psql]
-    assert kinds == ["shape", "count", "count", "census", "shape", "count", "count"]  # + the no-body shape read
+    kinds = ["count" if "'count'" in c[-1] else "census" if "'asset'" in c[-1]
+             else "universe" if "'uni'" in c[-1] else "shape" for c in psql]
+    assert kinds == ["shape", "count", "count", "census", "universe", "universe", "universe",
+                     "shape", "count", "count"]  # + the no-body shape read
     assert kinds.count("census") == 1
     assert "FROM asset_declaration" in psql[3][-1] and "FROM site_declaration" in psql[3][-1]
+    assert [re.search(r"FROM (\w+)", c[-1]).group(1) for c in psql[4:7]] == [t for t, _ in cd.UNIVERSE_TABLES]
 
 
 def test_a_row_count_that_changed_is_printed_and_does_not_fail_the_run(tmp_path, pol, capsys):
@@ -1055,9 +1073,9 @@ def test_the_no_body_read_sits_between_the_census_and_the_after_counts(tmp_path,
     fake = Fake([asset("A1")], ALL_DEPS, nb_tables={"asset_fielding": {"label": True, "rows": 1, "no_body": 1}})
     go(tmp_path, pol, fake, capsys=capsys)
     sqls = [c[-1] for c in fake.calls if "psql" in c]
-    tags = ["nb" if "'nb_" in q else "census" if "'asset'" in q else "count" if "'count'" in q else "shape"
-            for q in sqls]
-    assert tags == ["shape", "count", "census", "nb", "nb", "count"]
+    tags = ["nb" if "'nb_" in q else "census" if "'asset'" in q else "count" if "'count'" in q
+            else "uni" if "'uni'" in q else "shape" for q in sqls]
+    assert tags == ["shape", "count", "census", "uni", "uni", "uni", "nb", "nb", "count"]
 
 
 
@@ -1781,8 +1799,9 @@ def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys)
         run = _PgRun(dsn, ALL_DEPS)
         code, out, so, err = go(tmp_path, pol, run, "--site-dims-read", capsys=capsys)
         assert code == 1, err
-        # 8: shape, counts before (2 tables), census, no-body shape and counts (C-3), counts after (2); all READ ONLY.
-        assert len(run.sqls) == 8 and all("READ ONLY" in s for s in run.sqls)
+        # 11: shape, counts before (2 tables), census, the asset universe (3 store tables), no-body shape and
+        # counts (C-3), counts after (2); all READ ONLY.
+        assert len(run.sqls) == 11 and all("READ ONLY" in s for s in run.sqls)
         assert _state_of_every_table(dsn) == before
         counts = {"asset_declaration": len(PG_ASSETS), "site_declaration": len(PG_SITES)}
         assert result_json(out)["row_counts"] == {"before": counts, "after": counts, "changed": []}
@@ -2072,3 +2091,221 @@ def test_l_the_printed_sha256_changes_when_only_policy_ids_changes(tmp_path, pol
         _, _, so, _ = go(d, pol, fake, "--accepted-list", str(lst), capsys=capsys)
         shas.append(re.search(r"summary\taccepted_list\tsha256=([0-9a-f]{64})", so).group(1))
     assert shas[0] != shas[1]
+
+
+# ---------------------------------------------------------------------------
+# Undeclared assets: U(store) minus Declared(store), and the signed exceptions
+# ---------------------------------------------------------------------------
+
+FULL = {"data_rights_holder": ["H1"]}
+
+
+def _ua(out):
+    return {f["asset_id"]: f for f in result_json(out)["undeclared_assets"]["findings"]}
+
+
+def _exc_list(tmp_path, assets=None, name="exc.json", ids=None, **over):
+    body = {"signed_by": SIGNER, "signed_at": "2026-12-17",
+            "assets": [{"asset_id": "dis:2:1:1003", "reason": "a test reason"}] if assets is None else assets}
+    body.update(over)
+    p = tmp_path / name
+    p.write_text(json.dumps({"accepted_nation_only": {"signed_by": SIGNER, "signed_at": "2026-12-03",
+                                                      "tables": LOGISTICS_TABLES},
+                             "accepted_undeclared_assets": body,
+                             "policy_ids": ids or [POL_ID]}), encoding="utf-8", newline="\n")
+    return p
+
+
+def test_u_four_findings_with_seen_in_for_registry_telemetry_cm_and_all_three(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("R1", "edge-1"), ("ALL", "edge-2"), ("D1", "edge-1")],
+                telemetry=["T1", "ALL", "D1"], cm=["C1", "ALL"])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1
+    f = _ua(out)
+    assert set(f) == {"R1", "T1", "C1", "ALL"}
+    assert f["R1"] == {"asset_id": "R1", "verdict": "asset_undeclared", "seen_in": ["registry"],
+                       "registry_edge": "edge-1", "observed_edge": ""}
+    assert f["T1"]["seen_in"] == ["telemetry"] and f["T1"]["registry_edge"] == ""
+    assert f["C1"]["seen_in"] == ["cm"]
+    assert f["ALL"]["seen_in"] == ["registry", "telemetry", "cm"] and f["ALL"]["registry_edge"] == "edge-2"
+    r = result_json(out)["undeclared_assets"]
+    assert r["counts_by_seen_in"] == {"registry": 2, "telemetry": 2, "cm": 2}
+    assert "undeclared_asset\tR1\tasset_undeclared\tregistry\tedge-1\t-\n" in so
+    assert "undeclared_asset\tALL\tasset_undeclared\tregistry,telemetry,cm\tedge-2\t-\n" in so
+    assert "## Undeclared assets" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_u_an_undeclared_asset_shows_its_assigned_and_observed_edge_in_every_form(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("R1", "edge-unspecified", "edge-01")])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1
+    f = _ua(out)["R1"]
+    assert f["registry_edge"] == "edge-unspecified" and f["observed_edge"] == "edge-01"
+    assert "undeclared_asset\tR1\tasset_undeclared\tregistry\tedge-unspecified\tedge-01\n" in so
+    md = (out / "census.md").read_text(encoding="utf-8")
+    assert "| asset_id | verdict | seen_in | registry_edge | observed_edge |" in md
+    assert "| R1 | asset_undeclared | registry | edge-unspecified | edge-01 |" in md
+
+
+def test_u_an_asset_seen_only_in_telemetry_has_both_edges_empty(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], telemetry=["T1"])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    f = _ua(out)["T1"]
+    assert f["registry_edge"] == "" and f["observed_edge"] == ""
+    assert "undeclared_asset\tT1\tasset_undeclared\ttelemetry\t-\t-\n" in so
+    assert "| T1 | asset_undeclared | telemetry | - | - |" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_u_no_universe_gives_no_findings_and_the_key_is_present(tmp_path, pol, capsys):
+    code, out, _, _ = go(tmp_path, pol, Fake([asset("A1", FULL)]), capsys=capsys)
+    assert code == 0
+    assert result_json(out)["undeclared_assets"]["findings"] == []
+
+
+def test_u_a_declared_asset_with_complete_dims_is_no_finding(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("D1", "e")], telemetry=["D1"], cm=["D1"])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 0 and _ua(out) == {} and "asset_undeclared" not in so
+
+
+def test_u_a_declared_asset_missing_a_dimension_has_its_existing_verdict_only(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", None)], registry=[("D1", "e")], telemetry=["D1"])
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1 and _ua(out) == {}
+    assert ("asset_declaration", "D1", "data_rights_holder", "no_value") in listed(so)
+    assert "asset_undeclared" not in so
+
+
+def test_u_a_file_row_asset_with_no_declaration_is_both_file_assets_row_and_undeclared(tmp_path, pol, capsys):
+    fake = Fake([], [MAPPER_DEP], registry=[("fa", "e")], files={"/ontology/releasability.yaml": json.dumps(
+        {"assets": {"fa": {"originator_nation": "ATL"}}})})
+    code, out, so, _ = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 1
+    assert ("file_assets_row", "fa", "data_rights_holder", "cannot_state") in listed(so)
+    assert _ua(out)["fa"]["verdict"] == "asset_undeclared"
+
+
+def test_u_an_excepted_id_is_undeclared_accepted_and_exits_0_with_nothing_else_open(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", FULL)], registry=[("dis:2:1:1003", "e1")], telemetry=["D1"])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(_exc_list(tmp_path)), capsys=capsys)
+    assert code == 0 and err == ""
+    assert _ua(out)["dis:2:1:1003"]["verdict"] == "undeclared_accepted"
+    assert "undeclared_asset\tdis:2:1:1003\tundeclared_accepted\tregistry\te1\t-\n" in so
+    assert "a test reason" not in so + (out / "census.json").read_text(encoding="utf-8")
+    assert SIGNER not in so + (out / "census.json").read_text(encoding="utf-8")
+
+
+def test_u_an_exception_does_not_excuse_another_id_or_another_gap(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", None)], registry=[("dis:2:1:1003", "e1"), ("other", "e1")])
+    code, out, _, _ = go(tmp_path, pol, fake, "--accepted-list", str(_exc_list(tmp_path)), capsys=capsys)
+    assert code == 1 and _ua(out)["other"]["verdict"] == "asset_undeclared"
+    fake = Fake([asset("D1", FULL)], registry=[("dis:2:1:1003", "e1"), ("other", "e1")])
+    (tmp_path / "b").mkdir()
+    code, *_ = go(tmp_path / "b", pol, fake, "--accepted-list", str(_exc_list(tmp_path)), capsys=capsys)
+    assert code == 1
+
+
+def test_u_an_exception_for_a_declared_or_unknown_id_is_exception_unused_and_does_not_fail(tmp_path, pol, capsys):
+    lst = _exc_list(tmp_path, [{"asset_id": "D1", "reason": "r"}, {"asset_id": "ghost", "reason": "r"}])
+    fake = Fake([asset("D1", FULL)], registry=[("D1", "e")])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert code == 0 and err == ""
+    assert "undeclared_asset\tD1\texception_unused\tdeclared\t-\n" in so
+    assert "undeclared_asset\tghost\texception_unused\tunknown_here\t-\n" in so
+    assert result_json(out)["undeclared_assets"]["exception_unused"] == [
+        {"asset_id": "D1", "why": "declared"}, {"asset_id": "ghost", "why": "unknown_here"}]
+
+
+@pytest.mark.parametrize("make", ["extra_key", "asset_extra_key", "empty_reason", "reason_513", "bad_id",
+                                  "long_id", "dup_id", "unsigned", "empty_assets", "no_reason", "not_a_list"])
+def test_u_each_malformed_exception_section_is_exit_3_and_writes_nothing(tmp_path, pol, capsys, make):
+    a = {"asset_id": "dis:2:1:1003", "reason": "r"}
+    kw = {}
+    if make == "extra_key":
+        kw = {"note": "x"}
+    elif make == "asset_extra_key":
+        a["note"] = "x"
+    elif make == "empty_reason":
+        a["reason"] = ""
+    elif make == "reason_513":
+        a["reason"] = "x" * 513
+    elif make == "bad_id":
+        a["asset_id"] = "has space"
+    elif make == "long_id":
+        a["asset_id"] = "a" * 65
+    elif make == "unsigned":
+        kw = {"signed_by": " "}
+    elif make == "no_reason":
+        del a["reason"]
+    assets = [] if make == "empty_assets" else "x" if make == "not_a_list" else \
+        [a, dict(a)] if make == "dup_id" else [a]
+    fake = Fake([asset("A1", FULL)], registry=[("dis:2:1:1003", "e")])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list",
+                            str(_exc_list(tmp_path, assets, **kw)), capsys=capsys)
+    assert code == 3 and "REFUSED" in err and ("accepted_list_malformed" in err or "unsigned" in err)
+    assert not out.exists() and so == ""
+    assert not any("kubectl" in c or "bash" in c for c in fake.calls)  # before the guard
+
+
+def test_u_a_512_byte_reason_and_a_64_character_id_are_accepted(tmp_path):
+    lst = _exc_list(tmp_path, [{"asset_id": "a" * 64, "reason": "x" * 512}])
+    assert cd.load_undeclared_exceptions(str(lst)) == frozenset({"a" * 64})
+    lst = _exc_list(tmp_path, [{"asset_id": "b", "reason": "é" * 257}], name="two.json")  # 514 bytes
+    with pytest.raises(cd.Refusal):
+        cd.load_undeclared_exceptions(str(lst))
+
+
+def test_u_a_list_without_the_section_has_no_exceptions(tmp_path):
+    assert cd.load_undeclared_exceptions(str(_accepted(tmp_path))) == frozenset()
+
+
+def test_u_the_sha256_changes_when_an_exception_is_added(tmp_path):
+    one = cd.load_accepted_list(str(_exc_list(tmp_path)))[1]
+    two = cd.load_accepted_list(str(_exc_list(
+        tmp_path, [{"asset_id": "dis:2:1:1003", "reason": "a test reason"}, {"asset_id": "x", "reason": "r"}],
+        name="two.json")))[1]
+    assert one != two != cd.load_accepted_list(str(_accepted(tmp_path)))[1]
+
+
+def test_u_the_section_is_bound_to_the_policy_ids(tmp_path, pol, capsys):
+    lst = _exc_list(tmp_path, ids=[OTHER_ID])
+    fake = Fake([asset("A1", FULL)], registry=[("dis:2:1:1003", "e")])
+    code, out, so, err = go(tmp_path, pol, fake, "--accepted-list", str(lst), capsys=capsys)
+    assert code == 3 and "accepted_list_policy_mismatch" in err and not out.exists()
+
+
+@pytest.mark.parametrize("table", [t for t, _ in cd.UNIVERSE_TABLES])
+def test_u_a_missing_universe_table_is_exit_3_naming_it_and_writes_nothing(tmp_path, pol, capsys, table):
+    fake = Fake([asset("A1", FULL)], no_universe_table=table)
+    code, out, so, err = go(tmp_path, pol, fake, capsys=capsys)
+    assert code == 3 and f"REFUSED: {table}: missing or unreadable" in err
+    assert not out.exists() and so == ""
+
+
+def test_u_a_universe_result_with_no_end_row_is_exit_3(tmp_path, pol, capsys):
+    class NoEnd(Fake):
+        def _psql(self, sql):
+            return _cp("uni\tA\t\t\n") if "'uni'" in sql else super()._psql(sql)
+    _refused(tmp_path, pol, NoEnd([asset("A1", FULL)]), capsys, needle="did not end as expected")
+
+
+@pytest.mark.parametrize("table", [t for t, _ in cd.UNIVERSE_TABLES])
+def test_u_the_universe_sql_is_one_select_in_the_read_only_wrapper(tmp_path, pol, capsys, table):
+    sql = cd.universe_sql(table)
+    assert cd.read_only(sql).startswith(cd.RO_BEGIN) and ";" not in sql
+    assert re.match(r"\(SELECT\b", sql) and not re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|COPY)\b", sql)
+    with pytest.raises(ValueError):
+        cd.universe_sql("asset_declaration")
+    fake = Fake([asset("A1", FULL)], registry=[("R", "e")])
+    go(tmp_path, pol, fake, capsys=capsys)
+    assert len(fake.universe_sql) == 3
+    for q in fake.universe_sql:
+        assert q.startswith(cd.RO_BEGIN + " ") and q.endswith(" COMMIT;") and q.count("BEGIN") == 1
+
+
+def test_u_only_ids_table_names_and_the_registry_edge_are_printed(tmp_path, pol, capsys):
+    fake = Fake([asset("D1", {"data_rights_holder": ["H1"]})], registry=[("R1", "edge-1")], telemetry=["T1"])
+    code, out, so, err = go(tmp_path, pol, fake, capsys=capsys)
+    text = so + err + (out / "census.json").read_text(encoding="utf-8") + (out / "census.md").read_text(encoding="utf-8")
+    for v in SECRET_VALUES:
+        assert v not in text, v
