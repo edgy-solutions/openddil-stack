@@ -1,4 +1,4 @@
-h1:Xx4RhiHi1C8QHhAG2jOXzoIlBDyBmmRG8th7lnkQmPw=
+h1:fPNwVM59lAIZn+zM5kPZemksPLwphEzY5bT7MzEaL20=
 20260514040446_phase4a_pipeline_tables.sql h1:xGr2G36CM3DuKCB6+75KdwqjuLN/vkHsF3gAClJsV/Q=
 20260514110726_phase4a_cm_manual_discrepancies.sql h1:mHyFISzalKwI/FPYu8L7/UIMSpytue/ryycPRaYPy9M=
 20260514150847_phase4c5_edge_buffer_status.sql h1:a81UFmgUgHpbfYXlRBueSCdWSNQCKzsurmMuFZwpjv0=
@@ -45,3 +45,4 @@ h1:Xx4RhiHi1C8QHhAG2jOXzoIlBDyBmmRG8th7lnkQmPw=
 20261212000000_failure_episodes_label_stamp.sql h1:6bo7dlIBvMz1J6cd8dmI6jm7537Fl8k1V4CvjwEmDTE=
 20261213000000_declaration_correlation_label.sql h1:rHCWfjxrEE2xh1H+DJx4ijnMgoZcPELobv6B8jknaf0=
 20261214000000_region_registry_label.sql h1:fkwk6loh59e1TPkM8qvEcZkWuvRZQMX/2UsXz1uQndg=
+20261224000000_region_withheld_tally.sql h1:sI3GOwAisG5dyXUKz03estOanWBCvRWDGA88gM0NkDg=
