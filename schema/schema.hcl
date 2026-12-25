@@ -2688,7 +2688,8 @@ table "asset_fielding" {
 # failure_episodes -- closed manual-discrepancy episodes, projected at the tier
 # -----------------------------------------------------------------------------
 # ADR-0051 first slice, item 2. Carries the ADR-0029 labels and the producing
-# tier (edge_id). No usage-meter columns and no task columns in this increment.
+# tier (edge_id). No task columns. A later migration adds what ADR-0051
+# section 2 freezes at open: condition_ref and usage_at_open, declared last.
 # -----------------------------------------------------------------------------
 table "failure_episodes" {
   schema = schema.public
@@ -2801,6 +2802,22 @@ table "failure_episodes" {
     type = timestamptz
     null = false
     default = sql("now()")
+  }
+
+  # What the episode froze when it opened (ADR-0051 section 2): each is the
+  # JSON object the record carries under the same name, stored as given. SQL
+  # NULL is a missing value: the record carried no such key. It is never read
+  # as an empty object. A stored JSON null is a value, not a missing one (IS
+  # NULL is false for it); the projector never writes one, since it refuses a
+  # record whose key is present with the value null.
+  column "condition_ref" {
+    type = jsonb
+    null = true
+  }
+
+  column "usage_at_open" {
+    type = jsonb
+    null = true
   }
 
   primary_key {

@@ -18,6 +18,11 @@ WITHHELD = (
     "body_sha256", "stage", "reason", "asset_id", "episode_id", "detected_at",
     "body", "edge_id", "region_id", "first_seen_at", "last_seen_at", "times_seen",
 )
+# Columns a later migration added, by the file that adds them. They are in
+# schema.hcl and in their own file, and not in the creating migration.
+ADDED_LATER = {
+    "20261224020000_failure_episodes_condition_usage.sql": ("condition_ref", "usage_at_open"),
+}
 FLOOR = "20261031000000"
 
 
@@ -39,7 +44,15 @@ def test_table_declared_and_migrated():
     for c in COLUMNS:
         assert f'"{c}" ' in MIGRATION, c
         assert f'column "{c}"' in block, c
-    assert block.count("  column ") == len(COLUMNS)
+    later = [c for cols in ADDED_LATER.values() for c in cols]
+    for name, cols in ADDED_LATER.items():
+        text = (MIG_DIR / name).read_text(encoding="utf-8")
+        for c in cols:
+            assert f'ADD COLUMN IF NOT EXISTS "{c}" ' in text, c
+            assert f'"{c}"' not in MIGRATION, c
+            assert f'column "{c}"' in block, c
+    assert not set(later) & set(COLUMNS) and len(later) == len(set(later))
+    assert block.count("  column ") == len(COLUMNS) + len(later)
 
 
 def test_releasable_to_has_no_default():
@@ -96,7 +109,9 @@ def test_own_transaction_with_local_timeouts():
 
 
 def test_no_usage_meter_or_task_columns():
-    for c in COLUMNS:
+    # No column is named for one meter or for a task. usage_at_open holds the
+    # meters read at open as one object, keyed by meter kind.
+    for c in COLUMNS + tuple(c for cols in ADDED_LATER.values() for c in cols):
         assert not re.search(r"rounds|moves|task", c)
     assert not re.search(r'"[a-z_]*(rounds|moves|task)[a-z_]*" (text|int|jsonb|timestamptz)', MIGRATION)
 
