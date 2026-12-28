@@ -36,7 +36,9 @@ those tables sees a shape update for it. That is why this is a named step with
 its own prediction.
 
 REFUSALS (exit 3, nothing written, none retried). The write refuses when:
-  * a table lacks label_key (the migration is not applied);
+  * one of the 17 tables lacks label_key (the migration is not applied).
+    Only the 17 are checked: a table this script does not clear (one the
+    backfill also stamps, such as failure_episodes) never refuses it;
   * label_policy has no row; or the table label_policy_held is absent and the
     declaration is not NULL and declares more than one dimension. The trigger
     would refuse each row again and count it again, so a clear would change
@@ -204,13 +206,24 @@ def read_policy(kube: Kube) -> str | None:
     return policy_refusal(rows, dims, held)
 
 
+def check_columns(kube: Kube) -> None:
+    """Refuse when one of the 17 tables lacks label_key. The backfill's own
+    check also covers tables it stamps directly and this script never clears,
+    so this script checks only the tables it reads and writes."""
+    have = set(kube.psql(columns_sql()).split())
+    missing = [t for t, _ in TABLES if t not in have]
+    if missing:
+        raise Refusal("label_key is missing on: " + ", ".join(missing)
+                      + " (the migration 20261121000000 is not applied)")
+
+
 def count_all(kube: Kube) -> list[tuple[str, int]]:
     return [(t, int(kube.psql(count_sql(t)).strip())) for t, _ in TABLES]
 
 
 def step_dry_run(kube: Kube, out=None, err=None, size: int = BATCH_SIZE) -> int:
     out, err = out or sys.stdout, err or sys.stderr
-    bf.check_ready(kube, need_policy=False)
+    check_columns(kube)
     total = 0
     for t, pk in TABLES:
         keys = list_refused(kube, t, pk, size)
@@ -231,7 +244,7 @@ def step_dry_run(kube: Kube, out=None, err=None, size: int = BATCH_SIZE) -> int:
 
 def step_write(kube: Kube, expect: int, size: int = BATCH_SIZE, out=None, err=None) -> int:
     out, err = out or sys.stdout, err or sys.stderr
-    bf.check_ready(kube, need_policy=False)
+    check_columns(kube)
     why = read_policy(kube)
     if why:
         raise Refusal(why)

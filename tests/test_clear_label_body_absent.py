@@ -378,6 +378,26 @@ def test_the_migration_not_applied_refuses():
     assert "not applied" in e.value.reason
 
 
+def test_a_table_the_clear_does_not_touch_never_refuses_it():
+    # columns_sql may name tables beyond the 17 (the backfill also stamps
+    # failure_episodes directly). The clear reads and writes only the 17, so a
+    # store that reports the 17 and nothing else is ready for it.
+    assert "failure_episodes" not in [t for t, _ in cl.TABLES]
+    calls = []
+    kube = _kube(_store(counts={"inventory_items": 1}), calls)
+    assert cl.step_dry_run(kube, io.StringIO(), io.StringIO()) == 0
+    assert cl.step_write(_kube(_store(counts={"inventory_items": 1}), []), 1,
+                         out=io.StringIO(), err=io.StringIO()) == 0
+
+
+def test_one_of_the_17_missing_refuses_and_names_it():
+    have = [t for t, _ in cl.TABLES if t != "asset_fielding"] + ["failure_episodes"]
+    kube = _kube(_store(have_cols=have), [])
+    with pytest.raises(cl.Refusal) as e:
+        cl.step_write(kube, 0, out=io.StringIO(), err=io.StringIO())
+    assert e.value.reason.startswith("label_key is missing on: asset_fielding (")
+
+
 # --- arguments, guard and exit codes ----------------------------------------
 
 def _helm(tmp_path):
