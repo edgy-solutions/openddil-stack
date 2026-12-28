@@ -1,0 +1,25 @@
+{
+  "policy": {
+    "id": "urn:oid:1.3.6.1.4.1.32473.1",
+    "policy_identifier": "nation-only example",
+    "exports_4774": false,
+    "review_period": null,
+    "supersedes": null,
+    "declared_by": "nation-steward",
+    "declared_at": "2026-11-21T00:00:00Z",
+    "reason": "the policy rows were keyed under before a second dimension",
+    "dimensions": [
+      {
+        "name": "nation",
+        "type": "permissive",
+        "author": true,
+        "vocabulary": [
+          "ATL",
+          "BDR",
+          "CRD"
+        ],
+        "owner": "nation-steward"
+      }
+    ]
+  }
+}
