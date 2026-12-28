@@ -809,6 +809,93 @@ def test_an_insert_supplying_a_refused_sentinel_with_no_label_keeps_it_uncounted
     assert rows["n"] == [["0"]]
 
 
+# 8b. A track withheld for want of its launch row ------------------------------
+# The projector's munition_track writer inserts a track whose launch row has not
+# arrived with no label and label_key 'refused:launch_absent', and gives it the
+# launch row's label later with one UPDATE, gated on the track's key being NULL
+# or that sentinel. The helpers below send those writes in the projector's own
+# shape: the copy rule (a key is taken only beside a label, or when it is
+# itself refused) and the release gate.
+LAUNCH_ABSENT = "refused:launch_absent"
+
+
+def _copy_key(src_label: str, src_key: str) -> str:
+    return "CASE WHEN %s IS NOT NULL OR %s LIKE 'refused:%%' THEN %s END" % (src_label, src_key, src_key)
+
+
+def _track_withheld(mid: str) -> str:
+    """The insert of a track with no launch row: no launcher, no nation."""
+    return ("INSERT INTO munition_track (munition_asset_id, munition_type, ecef_x, ecef_y, ecef_z, "
+            "first_seen_at, last_sample_at, last_heard_at, originator_nation, releasable_to, "
+            "updated_at, label, label_key) "
+            "VALUES (%s, 'm', 1, 2, 3, now(), now(), now(), NULL, NULL, now(), NULL::jsonb, %s);"
+            % (_lit(mid), _copy_key("NULL::jsonb", "%s::text" % _lit(LAUNCH_ABSENT))))
+
+
+def _track_sample(mid: str) -> str:
+    """A later sample before the launch row: position and times only."""
+    return ("UPDATE munition_track SET ecef_x = 4, ecef_y = 5, ecef_z = 6, last_sample_at = now(), "
+            "last_heard_at = now(), updated_at = now() WHERE munition_asset_id = %s;" % _lit(mid))
+
+
+def _track_release(mid: str, nation: str, release: list | None, src_label: str, src_key: str) -> str:
+    """The launch row's join: launcher, nation columns, and its label by the copy rule."""
+    gate = "(munition_track.label_key IS NULL OR munition_track.label_key = %s)" % _lit(LAUNCH_ABSENT)
+    return ("UPDATE munition_track SET launcher_asset_id = 'launcher-1', event_urn = 'urn:example:fire-1', "
+            "originator_nation = %s, releasable_to = %s, updated_at = now(), "
+            "label = CASE WHEN %s THEN %s ELSE munition_track.label END, "
+            "label_key = CASE WHEN %s THEN %s ELSE munition_track.label_key END "
+            "WHERE munition_asset_id = %s AND launcher_asset_id IS NULL;"
+            % (_lit(nation), _arr(release), gate, src_label, gate, _copy_key(src_label, src_key), _lit(mid)))
+
+
+@requires_pg
+@pytest.mark.parametrize("policy", ["none", "nation_only", "two_dim"])
+def test_a_track_withheld_for_its_launch_row_keeps_the_sentinel_uncounted(policy):
+    setup = {"none": "", "nation_only": _policy(POLICY_1), "two_dim": _policy(POLICY_2, TWO_DIM_P2)}[policy]
+    rows = _run("\n".join([
+        setup,
+        _track_withheld("t1"),
+        _row("inserted", "munition_track", "munition_asset_id", "t1"),
+        _track_sample("t1"),
+        _row("sampled", "munition_track", "munition_asset_id", "t1"),
+        _tag("n", "(SELECT count(*) FROM label_refusal)"),
+    ]))
+    assert rows["inserted"] == [["t1", LAUNCH_ABSENT, NULL_MARK]]
+    assert rows["sampled"] == [["t1", LAUNCH_ABSENT, NULL_MARK]]
+    assert rows["n"] == [["0"]]
+
+
+@requires_pg
+def test_a_withheld_track_takes_its_launch_rows_label_when_released():
+    body = "\"public\".\"label_body_of\"('ATL', ARRAY['BDR']::text[])"
+    key = "\"public\".\"label_key_of\"('ATL', ARRAY['BDR']::text[])"
+    rows = _run("\n".join([
+        _policy(POLICY_1),
+        _track_withheld("t2"),
+        _track_release("t2", "ATL", ["BDR"], body, key),
+        _row("row", "munition_track", "munition_asset_id", "t2"),
+        _tag("expect", key + " ||| " + body),
+        _tag("n", "(SELECT count(*) FROM label_refusal)"),
+    ]))
+    assert rows["expect"][0][0].startswith("lk1:")
+    assert rows["row"] == [["t2", rows["expect"][0][0], rows["expect"][0][1]]]
+    assert rows["n"] == [["0"]]
+
+
+@requires_pg
+def test_a_withheld_track_takes_its_launch_rows_refused_key_when_released():
+    rows = _run("\n".join([
+        _policy(POLICY_2, TWO_DIM_P2),
+        _track_withheld("t3"),
+        _track_release("t3", "ATL", None, "NULL::jsonb", "'refused:label_body_absent'::text"),
+        _row("row", "munition_track", "munition_asset_id", "t3"),
+        _tag("n", "(SELECT count(*) FROM label_refusal)"),
+    ]))
+    assert rows["row"] == [["t3", "refused:label_body_absent", NULL_MARK]]
+    assert rows["n"] == [["0"]]
+
+
 # 9. Unsorted holder array ----------------------------------------------------
 
 @requires_pg
