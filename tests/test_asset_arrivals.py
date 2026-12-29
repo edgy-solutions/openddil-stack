@@ -7,6 +7,9 @@ ELECTRIFY = (ROOT / "electric" / "electrify.sql").read_text(encoding="utf-8")
 MIGRATION = (
     ROOT / "schema" / "migrations" / "20261015120000_asset_arrivals.sql"
 ).read_text(encoding="utf-8")
+WIDENED = (
+    ROOT / "schema" / "migrations" / "20261204000000_asset_declaration_history.sql"
+).read_text(encoding="utf-8")
 TABLES = ("asset_declaration", "asset_correlation", "asset_fielding")
 
 
@@ -18,6 +21,8 @@ def test_tables_declared_migrated_published():
 
 
 def test_source_check_matches_in_both():
-    check = "source IN ('declare', 'expect-confirm')"
-    assert MIGRATION.count(check) == 2
+    assert MIGRATION.count("source IN ('declare', 'expect-confirm')") == 2
+    # 20261204000000 widens both by 'amend-dims'.
+    check = "source IN ('declare', 'expect-confirm', 'amend-dims')"
+    assert WIDENED.count(check) == 2
     assert HCL.count(check) == 2
