@@ -47,7 +47,7 @@ def _kube(responses, calls):
     return rm.Kube("ctx-a", "ns-a", "pod-0", "openddil", run=run)
 
 
-def _store(have=None, active=1, nation=2, kept=1, deleted=(2, 2, 2)):
+def _store(have=None, active=1, nation=2, kept=1, deleted=(2, 2, 2), lagging=""):
     have = list(rm.TABLES) if have is None else have
 
     def responses(argv):
@@ -56,6 +56,8 @@ def _store(have=None, active=1, nation=2, kept=1, deleted=(2, 2, 2)):
             return _cp("\n".join(have) + "\n")
         if sql == rm.POLICY_SQL:
             return _cp(f"{active}\n")
+        if sql.startswith("SELECT region_id, count(*)"):
+            return _cp(lagging)
         if sql.startswith("SELECT count(*)") and "NOT (" in sql:
             return _cp(f"{kept}\n")
         if sql.startswith("SELECT count(*)"):
@@ -67,11 +69,69 @@ def _store(have=None, active=1, nation=2, kept=1, deleted=(2, 2, 2)):
 
 
 def test_the_predicate_is_one_constant_used_by_every_statement():
-    assert rm.NATION_ROW == "label_key IS NULL AND label IS NULL AND releasability_class NOT LIKE 'lk2:%'"
+    assert rm.NATION_ROW.startswith(
+        "label_key IS NULL AND label IS NULL AND releasability_class NOT LIKE 'lk2:%' AND region_id IN (")
     for t in rm.TABLES:
         assert rm.NATION_ROW in rm.count_sql(t)
         assert f"NOT ({rm.NATION_ROW})" in rm.kept_sql(t)
     assert rm.delete_sql().count(rm.NATION_ROW) == 3
+
+
+def test_the_predicate_requires_a_label_row_in_any_of_the_three_tables():
+    sub = rm.NATION_ROW.split("region_id IN (", 1)[1]
+    for t in rm.TABLES:
+        assert f'SELECT region_id FROM "{t}" WHERE releasability_class LIKE \'lk2:%\'' in sub
+    assert sub.count("UNION") == 2
+    for t in rm.TABLES:
+        lag = rm.lagging_sql(t)
+        assert rm.NATION_CLASS in lag and f"NOT (region_id IN ({rm.LABEL_REGIONS}))" in lag
+        assert "GROUP BY region_id" in lag
+
+
+def _timeout_calls(calls):
+    """For each captured argv: the SET ... statements that come before the query."""
+    return [[a for a in argv[:-1] if a.startswith("SET ")] for argv in calls]
+
+
+def test_every_non_delete_call_carries_a_30s_statement_timeout_before_the_query():
+    calls = []
+    rm.step_dry(_kube(_store(lagging="R9\t3\n"), calls), io.StringIO())
+    assert len(calls) == 1 + 3 * 3  # columns, then count, kept, lagging per table
+    for argv, sets in zip(calls, _timeout_calls(calls)):
+        assert sets == ["SET statement_timeout = '30s'"], argv[-1]
+        assert argv.index("SET statement_timeout = '30s'") < len(argv) - 1
+        assert argv[-2] == "-c" and argv[-3] == "SET statement_timeout = '30s'"
+    calls = []
+    rm.check_ready(_kube(_store(), calls), need_policy=True)
+    assert len(calls) == 2
+    assert all(s == ["SET statement_timeout = '30s'"] for s in _timeout_calls(calls))
+
+
+def test_the_delete_carries_both_timeouts_and_the_checks_before_it_carry_30s():
+    calls = []
+    rm.step_delete(_kube(_store(), calls), io.StringIO())
+    dels = [a for a in calls if a[-1].startswith("WITH d0 AS")]
+    assert len(dels) == 1
+    assert _timeout_calls(dels) == [["SET lock_timeout = '5s'", "SET statement_timeout = '120s'"]]
+    assert not any("30s" in " ".join(a) for a in dels)
+    others = [a for a in calls if a is not dels[0]]
+    assert others and all(s == ["SET statement_timeout = '30s'"] for s in _timeout_calls(others))
+
+
+def test_both_modes_print_the_regions_kept_for_want_of_label_rows():
+    lag = "R9\t3\n"
+    out = io.StringIO()
+    assert rm.step_dry(_kube(_store(lagging=lag), []), out) == rm.EXIT_OK
+    lines = out.getvalue().splitlines()
+    assert lines[:7] == ["region_fleet_summary\t2", "region_fleet_summary\tkept=1",
+                         "region_top_factors\t2", "region_top_factors\tkept=1",
+                         "region_wear_trends\t2", "region_wear_trends\tkept=1", "total\t6"]
+    assert lines[7:] == [f"{t}\tregion=R9\tkept_no_label_rows=3" for t in rm.TABLES]
+    out = io.StringIO()
+    assert rm.step_delete(_kube(_store(lagging=lag), []), out) == rm.EXIT_OK
+    lines = out.getvalue().splitlines()
+    assert lines[3] == "total\tdeleted=6"
+    assert lines[4:] == [f"{t}\tregion=R9\tkept_no_label_rows=3" for t in rm.TABLES]
 
 
 def test_dry_mode_prints_counts_and_kept_per_table_and_issues_no_write():
@@ -214,12 +274,12 @@ KEY, BODY = reg.KEY_ATL_NO_HOLDER, reg._body(["ATL"], [])
 
 
 def _seed() -> list[str]:
-    """Per table: an lk2 row with no label (written before any policy was
-    active), then under an active held policy two nation-mode rows, an lk2 row
+    """Per table: an lk2 row with no label in region R1 (written before any
+    policy was active, and what lets R1's nation rows go), then under an active held policy two nation-mode rows, an lk2 row
     the trigger stamps, and a row the trigger refuses."""
     lines = []
     for t in TABLES:
-        lines.append(reg._region(t, "R0", reg.KEY_ATL_H1, ["ATL"]))
+        lines.append(reg._region(t, "R1", reg.KEY_ATL_H1, ["ATL"]))
     lines.append(reg._active(A, DECL))
     for t in TABLES:
         lines += [
@@ -274,3 +334,45 @@ def test_delete_sql_removes_exactly_the_nation_rows_and_a_second_run_removes_non
         assert rows["again_" + t] == rows["post_" + t]
         assert len(rows["pre_" + t]) == 5
         assert rows["dry_" + t] == [["0"]] and rows["kept_" + t] == [["3"]]
+
+
+def _seed_two_regions() -> list[str]:
+    """RA has two nation rows in each table and an lk2 row in region_top_factors
+    only; RB has two nation rows in each table and no lk2 row anywhere. R2 has a
+    stamped lk2 row and R3 a refused row, in each table."""
+    lines = [reg._region("region_top_factors", "RA", reg.KEY_ATL_H1, ["ATL"]), reg._active(A, DECL)]
+    for t in TABLES:
+        for r in ("RA", "RB"):
+            lines += [reg._region(t, r, "ATL,BDR", ["ATL", "BDR"], orig="ATL"),
+                      reg._region(t, r, "", [], orig="ATL")]
+        lines += [reg._region(t, "R2", KEY, ["ATL"], key=KEY, body=BODY),
+                  reg._region(t, "R3", "ATL", ["ATL"], key=KEY, body=BODY)]
+    return lines
+
+
+def _by_region(tag: str) -> list[str]:
+    return ["SELECT '%s_%s', region_id, releasability_class FROM %s ORDER BY 2, 3;" % (tag, t, t)
+            for t in TABLES]
+
+
+@requires_pg
+def test_only_a_region_with_label_rows_loses_its_nation_rows():
+    rows = lbv._run("\n".join(
+        _seed_two_regions() + _probe() + _by_region("pre") + [rm.delete_sql() + ";"]
+        + _by_region("post") + [rm.delete_sql() + ";"] + _by_region("again")
+        + [_scalar("lag_" + t, "SELECT string_agg(region_id || ':' || n, ',') FROM (%s) q(region_id, n)"
+                   % rm.lagging_sql(t)) for t in TABLES]))
+    kept = {"region_fleet_summary": "4", "region_top_factors": "5", "region_wear_trends": "4"}
+    for t in TABLES:
+        assert rows["dry_" + t] == [["2"]], t  # RA's two nation rows only
+        assert rows["kept_" + t] == [[kept[t]]], t
+        assert rows["lag_" + t] == [["RB:2"]], t  # RB is named, not RA
+        pre = [r for r in rows["pre_" + t] if r[0] in ("RA", "RB")]
+        post = [r for r in rows["post_" + t]]
+        assert [r for r in pre if r[0] == "RB"] == [r for r in post if r[0] == "RB"] == [["RB", ""], ["RB", "ATL,BDR"]]
+        assert [r[1] for r in post if r[0] == "RA"] == ([reg.KEY_ATL_H1] if t == "region_top_factors" else [])
+        assert {r[0] for r in post} == {"R2", "R3", "RB"} | ({"RA"} if t == "region_top_factors" else set())
+        assert ["R3", "ATL"] in post and ["R2", KEY] in post
+        assert rows["again_" + t] == post
+        assert rows["dry_" + t] == [["2"]]  # the probe ran before the delete
+    assert rows["deleted"] == [["2", "2", "2"], ["0", "0", "0"]]

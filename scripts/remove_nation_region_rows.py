@@ -13,8 +13,23 @@ A NATION-MODE ROW is one for which
 
     label_key IS NULL AND label IS NULL AND releasability_class NOT LIKE 'lk2:%'
 
-(NATION_ROW below, used by both modes). A row with any label_key, including
-'refused:...', is never touched, and neither is a row whose class is an lk2 key.
+and whose region_id has at least one label-mode row (releasability_class LIKE
+'lk2:%') in any of the three tables (NATION_ROW below, used by both modes and
+the kept count). A row with any label_key, including 'refused:...', is never
+touched, and neither is a row whose class is an lk2 key.
+
+A region's nation rows go only once that region has an lk2 row in any of the
+three tables. A region the projector has not yet written an lk2 row for is
+still on nation classes in practice, so its nation rows are its live rows and
+would vanish until the next sweep. Such rows are kept, and both modes print, per
+table and region, "<table>\\tregion=<id>\\tkept_no_label_rows=<n>" for them
+(after the table lines in the dry mode, after the deleted lines in the delete
+mode); keeping a lagging region is not a refusal and the exit status stays 0.
+Run the script again once that region has lk2 rows.
+
+The dry counts and the delete are separate reads. A dry count read earlier can
+differ from the delete's own RETURNING counts if the projector writes in
+between; the delete's counts are the figure for what was removed.
 
 TWO INVOCATIONS, NEVER ONE
     python scripts/remove_nation_region_rows.py          --helm-dir ../openddil-helm -n NS --pod POD
@@ -24,12 +39,13 @@ TWO INVOCATIONS, NEVER ONE
     python scripts/remove_nation_region_rows.py --delete --helm-dir ../openddil-helm -n NS --pod POD
         deletes. Without --delete nothing is written. The three DELETEs run as
         one statement, so in one transaction, with lock_timeout and
-        statement_timeout set. It prints "<table>\\tdeleted=<n>" and
+        statement_timeout set. Every other call sets a 30s statement_timeout. It prints "<table>\\tdeleted=<n>" and
         "total\\tdeleted=<n>", taken from the DELETEs' own RETURNING rows, not
         from a separate count. A second run deletes 0.
 
 REFUSALS (exit 3, nothing written). --delete refuses when
-  (a) any of the three tables lacks label_key (20261214000000 is not applied);
+  (a) any of the three tables lacks label_key or region_id (20261214000000 is
+      not applied);
   (b) no row of label_policy_held has active = true. With no held policy the
       projector still writes nation-mode rows, so they are live data.
 Neither refusal is retried. The dry mode refuses on (a) only.
@@ -62,9 +78,18 @@ EXIT_GUARD = 78
 
 TABLES: tuple[str, ...] = ("region_fleet_summary", "region_top_factors", "region_wear_trends")
 
-# One definition of a nation-mode row, used by the dry count, the kept count and
-# the DELETE.
-NATION_ROW = "label_key IS NULL AND label IS NULL AND releasability_class NOT LIKE 'lk2:%'"
+# The old nation-mode test, on the row alone.
+NATION_CLASS = "label_key IS NULL AND label IS NULL AND releasability_class NOT LIKE 'lk2:%'"
+
+# Regions with a label-mode row in any of the three tables.
+LABEL_REGIONS = "SELECT region_id FROM " + " UNION SELECT region_id FROM ".join(
+    f'"{t}" WHERE releasability_class LIKE \'lk2:%\'' for t in TABLES)
+
+# One definition of a nation-mode row to remove, used by the dry count, the kept
+# count and the DELETE: nation-class, and its region has label-mode rows.
+NATION_ROW = f"{NATION_CLASS} AND region_id IN ({LABEL_REGIONS})"
+
+STMT_TIMEOUT = "30s"
 
 POLICY_SQL = "SELECT count(*) FROM label_policy_held WHERE active"
 DELETED_TAG = "deleted"
@@ -99,8 +124,8 @@ def lit(value) -> str:
 def columns_sql() -> str:
     names = ", ".join(lit(t) for t in TABLES)
     return ("SELECT table_name FROM information_schema.columns "
-            "WHERE table_schema = 'public' AND column_name = 'label_key' "
-            f"AND table_name IN ({names}) ORDER BY 1")
+            "WHERE table_schema = 'public' AND column_name IN ('label_key', 'region_id') "
+            f"AND table_name IN ({names}) GROUP BY table_name HAVING count(*) = 2 ORDER BY 1")
 
 
 def count_sql(table: str) -> str:
@@ -111,6 +136,12 @@ def count_sql(table: str) -> str:
 def kept_sql(table: str) -> str:
     """Rows the delete would keep."""
     return f"SELECT count(*) FROM {ident(table)} WHERE NOT ({NATION_ROW})"
+
+
+def lagging_sql(table: str) -> str:
+    """Nation-class rows kept because their region has no label-mode row."""
+    return (f"SELECT region_id, count(*) FROM {ident(table)} WHERE {NATION_CLASS} "
+            f"AND NOT (region_id IN ({LABEL_REGIONS})) GROUP BY region_id ORDER BY region_id")
 
 
 def delete_sql(tables: tuple[str, ...] = TABLES) -> str:
@@ -166,6 +197,8 @@ class Kube:
                          "-d", self.db, "-v", "ON_ERROR_STOP=1", "-tA", "-F", "\t"]
         if timeouts:
             a += ["-c", "SET lock_timeout = '5s'", "-c", "SET statement_timeout = '120s'"]
+        else:
+            a += ["-c", f"SET statement_timeout = '{STMT_TIMEOUT}'"]
         return a + ["-c", sql]
 
     def psql(self, sql: str, timeouts: bool = False) -> str:
@@ -175,11 +208,20 @@ class Kube:
         return p.stdout
 
 
+def write_lagging(kube: Kube, out) -> None:
+    for t in TABLES:
+        for line in kube.psql(lagging_sql(t)).splitlines():
+            parts = line.rstrip("\r").split("\t")
+            if len(parts) != 2:
+                continue
+            out.write(f"{t}\tregion={parts[0]}\tkept_no_label_rows={parts[1]}\n")
+
+
 def check_ready(kube: Kube, need_policy: bool) -> None:
     have = set(kube.psql(columns_sql()).split())
     missing = [t for t in TABLES if t not in have]
     if missing:
-        raise Refusal("label_key is missing on: " + ", ".join(missing)
+        raise Refusal("label_key or region_id is missing on: " + ", ".join(missing)
                       + " (the migration 20261214000000 is not applied)")
     if need_policy:
         try:
@@ -201,6 +243,7 @@ def step_dry(kube: Kube, out=None) -> int:
         total += n
         out.write(f"{t}\t{n}\n{t}\tkept={k}\n")
     out.write(f"total\t{total}\n")
+    write_lagging(kube, out)
     return EXIT_OK
 
 
@@ -211,6 +254,7 @@ def step_delete(kube: Kube, out=None) -> int:
     for t, n in zip(TABLES, counts):
         out.write(f"{t}\tdeleted={n}\n")
     out.write(f"total\tdeleted={sum(counts)}\n")
+    write_lagging(kube, out)
     return EXIT_OK
 
 
