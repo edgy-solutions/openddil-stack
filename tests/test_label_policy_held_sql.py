@@ -196,3 +196,50 @@ def test_a_stamp_refusal_over_a_keyed_row_replaces_its_key():
         lbv._row("row", "inventory_items", "id", "k")]))
     assert rows["row"][0][1].startswith("lk1:")
     assert rows["row"][1] == ["k", sentinel, lbv.NULL_MARK]
+
+
+# --- postgres: the migration over a store that holds data ------------------------
+
+def _before_held(rows: list[tuple[str, str | None, list | None]]) -> list[str]:
+    """The chain up to 20261202000000 (which refuses a no-body row under a
+    two-dimension declaration), that declaration in label_policy, then rows."""
+    return [lbv._policy(P2, lbv.TWO_DIM_P2, held=False)] + [lbv._ins(i, n, r) for i, n, r in rows]
+
+
+@requires_pg
+def test_migration_over_a_two_dimension_declaration_with_rows_present():
+    rows_in = [("r_bdr", "ATL", ["BDR"]), ("r_abs", "ATL", None)]
+    keyed = lbv._ins("kept", "ATL", None, H1["label_key"], H1["body"])
+    sel = lambda t: [lbv._row(t, "inventory_items", "id", i) for i in ("r_bdr", "r_abs", "kept")]
+    count = "SELECT 'n', (SELECT count(*) FROM inventory_items), (SELECT count(*) FROM label_policy_held);"
+    rows = lbv._run("\n".join(
+        _before_held(rows_in) + [keyed] + sel("pre") + [lbv._refusals("ref0"), lbv._strip_txn(MIGRATION)]
+        + sel("post") + [lbv._refusals("ref1"), count,
+                         "SELECT 'held', policy_id, active, declaration = %s FROM label_policy_held;"
+                         % lbv._jb(lbv.TWO_DIM_P2),
+                         lbv._ins("late", "ATL", ["BDR"]), lbv._row("late", "inventory_items", "id", "late")]),
+        upto=lbv.MIGRATION)
+    # Before: the old function refused both no-body rows under this declaration.
+    assert [r[1] for r in rows["pre"][:2]] == ["refused:label_body_absent"] * 2
+    # The migration changes no existing row and the refusal count is as it was.
+    assert rows["post"] == rows["pre"] and rows["ref1"] == rows["ref0"]
+    assert rows["n"] == [["3", "1"]]
+    assert rows["held"] == [[P2, "f", "t"]]
+    # A row written after it is keyed from its nation columns, not refused.
+    assert rows["late"][0][1].startswith("lk1:")
+
+
+@requires_pg
+def test_a_row_refused_as_label_body_absent_stays_refused_until_cleared():
+    sentinel = "refused:label_body_absent"
+    row = lbv._row("row", "inventory_items", "id", "x")
+    rows = lbv._run("\n".join(
+        _before_held([("x", "ATL", ["BDR"])]) + [row, lbv._strip_txn(MIGRATION), row,
+        # Writes that leave the key alone, or that move the nation, do not clear it.
+        "UPDATE inventory_items SET name = 'm' WHERE id = 'x';", row,
+        "UPDATE inventory_items SET originator_nation = 'BDR' WHERE id = 'x';", row,
+        "UPDATE inventory_items SET originator_nation = originator_nation WHERE id = 'x';", row,
+        # Clearing is what the clear script does: label_key to NULL.
+        "UPDATE inventory_items SET label_key = NULL WHERE id = 'x';", row]), upto=lbv.MIGRATION)
+    assert [r[1] for r in rows["row"][:5]] == [sentinel] * 5
+    assert rows["row"][5][1].startswith("lk1:")
