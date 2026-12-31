@@ -39,7 +39,9 @@ TWO INVOCATIONS, NEVER ONE
     python scripts/remove_nation_region_rows.py --delete --helm-dir ../openddil-helm -n NS --pod POD
         deletes. Without --delete nothing is written. The three DELETEs run as
         one statement, so in one transaction, with lock_timeout and
-        statement_timeout set. Every other call sets a 30s statement_timeout. It prints "<table>\\tdeleted=<n>" and
+        statement_timeout set (5s lock, 120s statement, both inside the 150s that
+        bounds each kubectl call). Every other call sets a 30s statement_timeout.
+        Every kubectl call is stopped after 150s. It prints "<table>\\tdeleted=<n>" and
         "total\\tdeleted=<n>", taken from the DELETEs' own RETURNING rows, not
         from a separate count. A second run deletes 0.
 
@@ -54,7 +56,8 @@ WHAT IT COSTS. Each deleted row is an Electric shape delete: every shape over
 these tables sees one message per row. Run it once, after the policy is active
 and the projector writes lk2 classes, and read the dry output first.
 
-EXIT CODES: 0 done, 3 refused, 78 the cluster guard refused.
+EXIT CODES: 0 done, 3 refused, 4 outcome unknown (a kubectl call timed out: read
+the tables before a re-run), 78 the cluster guard refused.
 
 THE CLUSTER GUARD runs first: the chart's scripts/lib/require-cluster.sh, as in
 scripts/backfill_label_key.py. Its exit 78 is a halt. Every kubectl call is then
@@ -74,6 +77,7 @@ import sys
 
 EXIT_OK = 0
 EXIT_REFUSED = 3
+EXIT_UNKNOWN = 4
 EXIT_GUARD = 78
 
 TABLES: tuple[str, ...] = ("region_fleet_summary", "region_top_factors", "region_wear_trends")
@@ -90,9 +94,18 @@ LABEL_REGIONS = "SELECT region_id FROM " + " UNION SELECT region_id FROM ".join(
 NATION_ROW = f"{NATION_CLASS} AND region_id IN ({LABEL_REGIONS})"
 
 STMT_TIMEOUT = "30s"
+KUBECTL_TIMEOUT_S = 150
 
 POLICY_SQL = "SELECT count(*) FROM label_policy_held WHERE active"
 DELETED_TAG = "deleted"
+
+
+class Unknown(Exception):
+    """A kubectl call timed out: what it did in the pod is not known."""
+
+    def __init__(self, what: str):
+        super().__init__(what)
+        self.what = what
 
 
 class Refusal(Exception):
@@ -202,7 +215,11 @@ class Kube:
         return a + ["-c", sql]
 
     def psql(self, sql: str, timeouts: bool = False) -> str:
-        p = self.run(self.argv(sql, timeouts), capture_output=True, text=True)
+        try:
+            p = self.run(self.argv(sql, timeouts), capture_output=True, text=True,
+                         timeout=KUBECTL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise Unknown("the delete" if timeouts else "a read") from None
         if p.returncode != 0:
             raise Refusal(f"psql in {self.pod}: {p.stderr.strip()[:500]}")
         return p.stdout
@@ -280,6 +297,13 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
         if r.state:
             print(json.dumps(r.state, indent=2, sort_keys=True), file=sys.stderr)
         return EXIT_REFUSED
+    except Unknown as u:
+        print(f"OUTCOME UNKNOWN: kubectl exec did not finish within {KUBECTL_TIMEOUT_S}s "
+              f"during {u.what}. The kubectl client was stopped; the psql session in the "
+              "pod may still be running, and the delete may or may not have committed. "
+              "Read the tables with the dry mode (no --delete) before a re-run.",
+              file=sys.stderr)
+        return EXIT_UNKNOWN
 
 
 if __name__ == "__main__":

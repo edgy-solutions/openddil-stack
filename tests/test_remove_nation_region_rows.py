@@ -376,3 +376,63 @@ def test_only_a_region_with_label_rows_loses_its_nation_rows():
         assert rows["again_" + t] == post
         assert rows["dry_" + t] == [["2"]]  # the probe ran before the delete
     assert rows["deleted"] == [["2", "2", "2"], ["0", "0", "0"]]
+
+
+# --- the 150s limit around every kubectl call -------------------------------
+
+def _timeout_kube(calls, kws, **store):
+    def run(argv, **kw):
+        calls.append(argv)
+        kws.append(kw)
+        return _store(**store)(argv)
+    return rm.Kube("ctx-a", "ns-a", "pod-0", "openddil", run=run)
+
+
+def test_every_kubectl_call_passes_the_150s_timeout():
+    assert rm.KUBECTL_TIMEOUT_S == 150
+    for step in (rm.step_dry, rm.step_delete):
+        calls, kws = [], []
+        step(_timeout_kube(calls, kws, lagging="R9\t3\n"), io.StringIO())
+        assert len(calls) > 3 and len(kws) == len(calls)
+        assert all(kw.get("timeout") == 150 for kw in kws)
+
+
+def _timing_out_runner(match):
+    def run(argv, **kw):
+        if argv[0] == "bash":
+            return _cp("cluster: ctx-a (asserted)\n")
+        if match(argv[-1]):
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+        return _store()(argv)
+    return run
+
+
+def test_main_delete_timeout_is_exit_4_outcome_unknown(tmp_path, capsys):
+    run = _timing_out_runner(lambda sql: sql.startswith("WITH d0 AS"))
+    assert rm.main(["--delete", "--helm-dir", str(_helm(tmp_path))] + ARGS, run=run) == 4
+    cap = capsys.readouterr()
+    assert "OUTCOME UNKNOWN" in cap.err and "the delete" in cap.err
+    assert "before a re-run" in cap.err and "within 150s" in cap.err
+    assert "deleted=" not in cap.out and "total" not in cap.out
+
+
+def test_main_dry_timeout_on_a_count_is_exit_4_a_read(tmp_path, capsys):
+    run = _timing_out_runner(lambda sql: sql.startswith("SELECT count(*)"))
+    assert rm.main(["--helm-dir", str(_helm(tmp_path))] + ARGS, run=run) == 4
+    cap = capsys.readouterr()
+    assert "OUTCOME UNKNOWN" in cap.err and "a read" in cap.err
+    assert "total" not in cap.out
+
+
+def test_a_hung_real_kubectl_is_stopped_by_the_timeout(tmp_path, monkeypatch):
+    import time
+    k = tmp_path / "kubectl"
+    k.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    k.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setattr(rm, "KUBECTL_TIMEOUT_S", 1)
+    t0 = time.monotonic()
+    with pytest.raises(rm.Unknown) as e:
+        rm.Kube("ctx-a", "ns-a", "pod-0", "openddil").psql("SELECT 1", timeouts=True)
+    assert time.monotonic() - t0 < 10
+    assert e.value.what == "the delete"
