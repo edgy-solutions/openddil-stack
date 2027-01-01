@@ -9,6 +9,9 @@ name: Schema checks
 #      label key functions) run against the Postgres service below, reached
 #      through OPENDDIL_TEST_PG_DSN. In CI a skipped test fails the job: a
 #      SQL test that skips here is a silent pass.
+#      tests/test_read_schema_revisions.py also starts its own postgres:15
+#      container through docker (no service, no host port) and pulls the Atlas
+#      image on demand; the runner has docker, so it does not skip.
 #
 #   2. Atlas semantic validation — `atlas migrate validate` replays every
 #      migration on a Postgres dev database and checks SQL syntax and
