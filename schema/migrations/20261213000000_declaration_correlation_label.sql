@@ -16,8 +16,13 @@
 --       {nation: {author: originator_nation, release: releasable_to or []}}
 --       plus the row's dims. A key sets label_key, label and label_declared_under.
 --       A no_key sets label_key = 'refused:<reason>', label NULL, the policy id
---       in label_declared_under: a refused row is admitted to no one. The refusal
---       is counted in label_refusal once, when it first appears.
+--       in label_declared_under. The gateway admits a refused row to no one only
+--       with its label-key filter on (OPENDDIL_LABEL_KEY_FILTER): no label is
+--       registered under a refused: key. With that filter off, the gateway
+--       filters this table by originator_nation and releasable_to, which the
+--       refusal leaves as written, so the row is served as it would be unrefused
+--       (see WHO A HELD ROW IS HIDDEN FROM). The refusal is counted in
+--       label_refusal once, when it first appears.
 --       No policy active: the body of label_key_stamp() of 20261203000000,
 --       copied unchanged below the held branch; label_declared_under NULL.
 --       life is NULL: a declaration row carries no life.
@@ -43,6 +48,15 @@
 -- The correlation hold-back is done in the store, not in the projector: a
 -- correlation with no declaration is stamped refused:no_label_record and is
 -- restamped when its declaration lands, so no projector change is needed.
+--
+-- WHO A HELD ROW IS HIDDEN FROM
+-- The hold hides a declaration or correlation row only with the gateway's
+-- label-key filter on. It sets label_key and label; it leaves originator_nation
+-- and releasable_to as the writer gave them. With the filter off, the gateway
+-- filters both tables by those two columns, so a held row is served to its
+-- nation and to the nations it is released to, like any other row. Activating
+-- a held policy therefore needs the filter on (ruled 31 December). Readers that
+-- go round the gateway's row filter, and database roles, see every row.
 --
 -- STORED ROWS
 -- The file ends with the no-op UPDATE of every declaration row. Rows stored
