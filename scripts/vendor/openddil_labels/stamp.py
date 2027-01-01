@@ -2,6 +2,11 @@
 
 A label is stamped from what the row declares. Nothing is filled in: an absent
 dimension is a NoKey, an empty list is a value.
+
+One mapping, ruled 9 December: an absent release (None) compiles as []. The
+store writes an absent release as an empty array and cannot tell absent from
+empty, so a null release would give a key the store refuses. This maps no
+dimension and fills no value the row did not carry.
 """
 
 from collections.abc import Mapping
@@ -19,7 +24,8 @@ class Stamped:
 
 
 def declared_from_row(originator_nation, releasable_to, dims):
-    """Copy the declared values into the label mapping. Never fills a value."""
+    """Copy the declared values into the label mapping. Never fills a value; an
+    absent release is [], as the store reads it."""
     try:
         if dims is None:
             dims = {}
@@ -27,7 +33,12 @@ def declared_from_row(originator_nation, releasable_to, dims):
             return NoKey("dims_malformed", None)
         if "nation" in dims:
             return NoKey(admission.DIMENSION_UNDECLARED, "nation")
-        rel = list(releasable_to) if isinstance(releasable_to, (list, tuple)) else releasable_to
+        if releasable_to is None:
+            rel = []
+        elif isinstance(releasable_to, (list, tuple)):
+            rel = list(releasable_to)
+        else:
+            rel = releasable_to
         out = {"nation": {"author": originator_nation, "release": rel}}
         out.update(dims)
         return out
