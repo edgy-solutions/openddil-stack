@@ -517,6 +517,18 @@ def test_the_flag_with_no_waiting_key_says_zero(tmp_path, capsys):
     assert "summary\tawaiting\t0\tphase=before_activation" in so.splitlines()
 
 
+def test_the_flag_with_a_waiting_key_and_another_gap_still_exits_1_and_lists_both(tmp_path, capsys):
+    _, code, out, so, _ = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]}), asset("A2", {"colour": ["x"]})],
+        [(HELD_ID, False, _held_decl())], "nation", "--before-activation")
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "declared_awaiting_activation"),
+                          ("asset_declaration", "A2", "colour", "undeclared_key")]
+    assert "summary\tawaiting\t1\tphase=before_activation" in so.splitlines()
+    assert "still waiting after activation" not in so
+    assert result_json(out)["awaiting_count"] == 1
+
+
 HELD_ID2 = "urn:oid:1.3.6.1.4.1.32473.8"
 OWN_ID = "urn:oid:1.3.6.1.4.1.32473.1"
 
@@ -1352,13 +1364,163 @@ def test_gate_all_three_equal_passes_with_the_census_exit_and_counts_beside_it(t
     g = result_json(out)["gate"]
     assert g["result"] == "pass" and g["store"] == STORE_ID and g["context"] == "ctx-a"
     assert g["namespace"] == "ns-a" and len(g["reads"]) == 2
-    assert set(g["reads"][0]) == {"role", "deployment", "container", "pod", "no_body_id"}
+    assert set(g["reads"][0]) == {"role", "deployment", "container", "pod", "no_body_id", "active_id", "held_ids"}
     assert "## Gate" in (out / "census.md").read_text(encoding="utf-8")
 
 
 def test_without_the_gate_census_json_has_no_gate_key(tmp_path, pol, capsys):
     _, out, _, _ = go(tmp_path, pol, Fake(GOOD_ROWS), capsys=capsys)
     assert "gate" not in result_json(out)
+
+
+NNO_ID = "urn:oid:1.3.6.1.4.1.32473.2"        # not-nation-only.json, the index's active file
+ONE_MORE = json.dumps({"policy_set": {"active": "not-nation-only.json", "no_body": "no-body-a.json",
+                                      "files": ["not-nation-only.json", "no-body-a.json", "no-body-b.json"]}})
+
+
+def _gate_held(tmp_path, pol, capsys, held, fake_kw=None):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID, held=held,
+                    nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}},
+                    **(fake_kw or {}))
+    return fake, _gate(tmp_path, pol, capsys, fake)[1]
+
+
+def _hrows(active, *others):
+    return [(active, True, _held_decl(active))] + [(i, False, _held_decl(i)) for i in others]
+
+
+def test_gate_active_and_held_all_equal_both_agree_and_pass(tmp_path, pol, capsys):
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, _hrows(NNO_ID, STORE_ID))
+    lines = _gate_lines(so)
+    both = f"{STORE_ID},{NNO_ID}"
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id", "store", NNO_ID] in lines
+    assert ["gate", "active_id", "stamp", "stamp/main", "stamp-abc12-s0", NNO_ID] in lines
+    assert ["gate", "active_id", "pep", "pep/pep", "pep-abc12-p0", NNO_ID] in lines
+    assert ["gate", "held_ids", "store", both] in lines
+    assert ["gate", "held_ids", "pep", "pep/pep", "pep-abc12-p0", both] in lines
+    assert ["gate", "active_id_agree", "yes"] in lines and ["gate", "held_ids_agree", "yes"] in lines
+    assert lines.index(["gate", "active_id", "store", NNO_ID]) > lines.index(["gate", "no_body_id", "store", STORE_ID])
+    assert lines.index(["gate", "held_ids_agree", "yes"]) < [l[1] for l in lines].index("accepted_list_sha256")
+    g = result_json(out)["gate"]
+    assert g["store_active_id"] == NNO_ID and g["store_held_ids"] == sorted([STORE_ID, NNO_ID])
+    assert g["active_id_agree"] is True and g["held_ids_agree"] is True
+    assert g["reads"][0]["active_id"] == NNO_ID and g["reads"][0]["held_ids"] == sorted([STORE_ID, NNO_ID])
+
+
+def test_gate_the_gap_store_active_on_the_new_id_pods_on_the_old(tmp_path, pol, capsys):
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, _hrows(STORE_ID, NNO_ID))
+    lines = _gate_lines(so)
+    assert code == 0 and err == "" and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id", "store", STORE_ID] in lines
+    assert ["gate", "active_id", "stamp", "stamp/main", "stamp-abc12-s0", NNO_ID] in lines
+    assert ["gate", "active_id_agree", "no"] in lines and ["gate", "held_ids_agree", "yes"] in lines
+    assert result_json(out)["gate"]["active_id_agree"] is False
+
+
+def test_gate_a_pod_index_with_one_more_file_than_the_store_held_ids_disagree(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID, held=_hrows(NNO_ID, STORE_ID),
+                    nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}})
+    fake.pod_files[("pep-abc12-p0", "/lp-pep/index.json")] = ONE_MORE
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    lines = _gate_lines(so)
+    assert code == 0 and ["gate", "held_ids_agree", "no"] in lines and ["gate", "active_id_agree", "yes"] in lines
+    assert ["gate", "held_ids", "pep", "pep/pep", "pep-abc12-p0",
+            ",".join(sorted([STORE_ID, NNO_ID, OTHER_ID]))] in lines
+
+
+def test_gate_no_held_table_store_ids_absent_and_both_agree_lines_do_not_apply(tmp_path, pol, capsys):
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, None)
+    lines = _gate_lines(so)
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id", "store", "absent"] in lines and ["gate", "held_ids", "store", "absent"] in lines
+    assert ["gate", "active_id_agree", "does not apply (no label_policy_held table)"] in lines
+    assert ["gate", "held_ids_agree", "does not apply (no label_policy_held table)"] in lines
+    g = result_json(out)["gate"]
+    assert g["store_active_id"] is None and g["store_held_ids"] is None
+    assert g["active_id_agree"] is None and g["held_ids_agree"] is None
+    assert g["active_id_agree_reason"] == g["held_ids_agree_reason"] == "no label_policy_held table"
+
+
+def test_gate_a_no_body_id_that_is_not_a_held_row_makes_the_held_line_not_apply(tmp_path, pol, capsys):
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, [(NNO_ID, True, _held_decl(NNO_ID))])
+    lines = _gate_lines(so)
+    why = f"the store's no-body policy {STORE_ID} is not a label_policy_held row"
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "held_ids_agree", f"does not apply ({why})"] in lines
+    assert ["gate", "active_id_agree", "yes"] in lines
+    g = result_json(out)["gate"]
+    assert g["held_ids_agree"] is None and g["held_ids_agree_reason"] == why
+    assert g["active_id_agree"] is True and g["active_id_agree_reason"] is None
+
+
+def test_gate_held_rows_and_no_active_row_make_the_active_line_not_apply(tmp_path, pol, capsys):
+    held = [(STORE_ID, False, _held_decl(STORE_ID)), (NNO_ID, False, _held_decl(NNO_ID))]
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, held)
+    lines = _gate_lines(so)
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id_agree", "does not apply (the store has no active row)"] in lines
+    assert ["gate", "held_ids_agree", "yes"] in lines
+    g = result_json(out)["gate"]
+    assert g["active_id_agree"] is None and g["active_id_agree_reason"] == "the store has no active row"
+    assert g["held_ids_agree"] is True
+
+
+def test_gate_two_active_held_rows_make_the_active_line_not_apply_and_the_result_is_unchanged(tmp_path, pol, capsys):
+    held = [(STORE_ID, True, _held_decl(STORE_ID)), (NNO_ID, True, _held_decl(NNO_ID))]
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, held)
+    lines = _gate_lines(so)
+    why = "the store has 2 active rows"
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id_agree", f"does not apply ({why})"] in lines
+    assert ["gate", "held_ids_agree", "yes"] in lines
+    g = result_json(out)["gate"]
+    assert g["active_id_agree"] is None and g["active_id_agree_reason"] == why
+    assert g["store_active_id"] is None and g["result"] == "pass"
+
+
+def test_gate_no_label_policy_row_with_a_held_table_makes_the_held_line_not_apply(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=None, held=_hrows(NNO_ID, STORE_ID),
+                    nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}})
+    flags = ["--gate", "--accepted-list", str(_accepted(tmp_path, policy_ids=[POL_ID])),
+             "--stamp-deployment", "stamp", "--pep-deployment", "pep"]
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake, flags=flags)
+    lines = _gate_lines(so)
+    why = "the store has no label_policy row"
+    assert code == 4
+    assert ["gate", "held_ids_agree", f"does not apply ({why})"] in lines
+    g = result_json(out)["gate"]
+    assert g["held_ids_agree"] is None and g["held_ids_agree_reason"] == why
+    assert g["result"] == "no_body_id_mismatch" and g["store"] is None
+
+
+def test_gate_a_real_mismatch_where_both_lines_apply_says_no(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID, held=_hrows(STORE_ID, NNO_ID),
+                    nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}})
+    fake.pod_files[("pep-abc12-p0", "/lp-pep/index.json")] = ONE_MORE
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    lines = _gate_lines(so)
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id_agree", "no"] in lines and ["gate", "held_ids_agree", "no"] in lines
+    g = result_json(out)["gate"]
+    assert g["active_id_agree"] is False and g["held_ids_agree"] is False
+    assert g["active_id_agree_reason"] is None and g["held_ids_agree_reason"] is None
+
+
+def test_gate_an_index_file_that_does_not_parse_is_exit_3_and_names_no_body(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID, held=_hrows(NNO_ID, STORE_ID))
+    fake.pod_files[("stamp-abc12-s0", "/lp-stamp/not-nation-only.json")] = '{"body": "SECRETVOCAB"}'
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 3 and "gate_unreadable: stamp stamp: file not-nation-only.json" in err
+    assert not out.exists()
+    assert "SECRETVOCAB" not in so + err
+
+
+def test_gate_output_holds_no_vocabulary_or_body(tmp_path, pol, capsys):
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, _hrows(NNO_ID, STORE_ID))
+    assert code == 0
+    for bit in ("ATL", "BDR", "CRD", "vocabulary", "nation-steward"):
+        assert bit not in so + err
 
 
 def test_gate_the_stamp_id_differs_is_exit_4_files_written(tmp_path, pol, capsys):
@@ -1485,7 +1647,7 @@ def test_gate_each_unreadable_case_is_exit_3_with_nothing_written(tmp_path, pol,
         assert bit not in err
 
 
-def test_gate_every_kubectl_argv_is_a_get_or_a_cat_of_the_index_and_its_no_body_file(tmp_path, pol, capsys):
+def test_gate_every_kubectl_argv_is_a_get_or_a_cat_of_the_index_and_each_of_its_files(tmp_path, pol, capsys):
     fake, (code, _, _, _) = _gate(tmp_path, pol, capsys)
     assert code == 0
     cats = []
@@ -1503,8 +1665,10 @@ def test_gate_every_kubectl_argv_is_a_get_or_a_cat_of_the_index_and_its_no_body_
     gate_cats = [c for c in cats if c[2].startswith("/lp-")]
     assert sorted(gate_cats) == sorted([("stamp-abc12-s0", "main", "/lp-stamp/index.json"),
                                         ("stamp-abc12-s0", "main", "/lp-stamp/no-body-a.json"),
+                                        ("stamp-abc12-s0", "main", "/lp-stamp/not-nation-only.json"),
                                         ("pep-abc12-p0", "pep", "/lp-pep/index.json"),
-                                        ("pep-abc12-p0", "pep", "/lp-pep/no-body-a.json")])
+                                        ("pep-abc12-p0", "pep", "/lp-pep/no-body-a.json"),
+                                        ("pep-abc12-p0", "pep", "/lp-pep/not-nation-only.json")])
     # the gate reads each of the two lists once
     assert sum(1 for c in fake.calls if c[0] == "kubectl" and c[5:7] == ["get", "pods"]) == 2  # census + gate
 
