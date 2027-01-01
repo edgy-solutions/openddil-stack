@@ -4,13 +4,14 @@ database test that applies the tree's migrations with Atlas and reads them back.
 
 The pure tests build TSV fixtures from the real schema/migrations/atlas.sum. No container.
 
-The database test (test_against_a_real_store) starts postgres:15 as l03rev-pg with no host
+The database test (test_against_a_real_store) starts postgres:15 in a container with no host
 port (Atlas and psql reach it through the container), applies schema/migrations with
 arigaio/atlas as tests-atlas/ does, and runs the tool's live mode through a stand-in
-`kubectl` that maps `exec <pod> -- <cmd>` to `docker exec -i l03rev-pg <cmd>`. It needs
-docker only (no service, no psql, no port), so the tests job of schema-checks.yml runs it
-with the rest of tests/ and it skips only where docker is absent. Image overrides:
-ATLAS_IMAGE, REVISIONS_TEST_PG_IMAGE.
+`kubectl` that maps `exec <pod> -- <cmd>` to `docker exec -i <container> <cmd>`. It needs
+docker only (no service, no psql, no port). It starts containers, so it is opt-in: it runs
+only when OPENDDIL_TEST_DOCKER=1, which the tests job of schema-checks.yml sets (a skip
+there fails the job). Overrides: ATLAS_IMAGE, REVISIONS_TEST_PG_IMAGE, and
+REVISIONS_TEST_PG_NAME for the container name (default revisions-test-pg-<pid>).
 
 tests/fixtures/require-cluster.sh is a copy of the chart's scripts/lib/require-cluster.sh
 (openddil-helm), the guard the tool runs first. Refresh it from the chart when that changes.
@@ -232,12 +233,12 @@ def test_live_psql_failure_is_exit_2(tmp_path):
 
 # --- the database test ------------------------------------------------------------
 
-PG = "l03rev-pg"
+PG = os.environ.get("REVISIONS_TEST_PG_NAME", "revisions-test-pg-%d" % os.getpid())
 PG_IMAGE = os.environ.get("REVISIONS_TEST_PG_IMAGE", "postgres:15")
 ATLAS_IMAGE = os.environ.get("ATLAS_IMAGE", "arigaio/atlas:0.32.0")
 STAND_IN = """#!/bin/sh
 # kubectl stand-in: answers the guard's `config current-context`, maps
-# `exec <pod> -- <cmd...>` to `docker exec -i l03rev-pg <cmd...>`. Nothing else.
+# `exec <pod> -- <cmd...>` to `docker exec -i <container> <cmd...>`. Nothing else.
 if [ "$1" = "config" ] && [ "$2" = "current-context" ]; then echo test-ctx; exit 0; fi
 while [ $# -gt 0 ] && [ "$1" != "exec" ]; do shift; done
 [ "$1" = "exec" ] || { echo "stand-in kubectl: unsupported" >&2; exit 2; }
@@ -269,7 +270,8 @@ def _atlas(*args, mount=None, ro=False):
     return _docker(*cmd, ATLAS_IMAGE, *args, timeout=300)
 
 
-@pytest.mark.skipif(shutil.which("docker") is None, reason="needs docker")
+@pytest.mark.skipif(os.environ.get("OPENDDIL_TEST_DOCKER") != "1" or shutil.which("docker") is None,
+                    reason="starts containers: set OPENDDIL_TEST_DOCKER=1 (needs docker)")
 def test_against_a_real_store(tmp_path):
     _docker("rm", "-f", "-v", PG, check=False)
     try:
