@@ -127,7 +127,7 @@ class Fake:
     def __init__(self, rows=(), deployments=(), files=None, site_table=False, site_dims_col=True,
                  asset_dims_col=True, records_col=True, drift=0, guard_rc=0, fail=None, psql_out=None,
                  nb_tables=None, nb_policy=None, nb_policy_table=None, region_cols=None,
-                 registry=(), telemetry=(), cm=(), no_universe_table=None):
+                 registry=(), telemetry=(), cm=(), no_universe_table=None, held=None):
         # nb_tables: {table: {"label": bool, "rows": n, "no_body": n, "body": n}}; absent = no such table
         self.nb_tables = dict(nb_tables or {})
         self.nb_policy = nb_policy
@@ -139,6 +139,9 @@ class Fake:
                          "telemetry_latest_state": [(a, "", "") for a in telemetry],
                          "asset_cm_state": [(a, "", "") for a in cm]}
         self.no_universe_table = no_universe_table
+        # held: None = no label_policy_held table; else [(policy_id, active, declaration text)], newest rows
+        self.held = None if held is None else list(held)
+        self.held_sql: list[str] = []
         self.universe_sql: list[str] = []
         # region_cols: {table: [columns]}; default, every region table has label_key and label
         self.region_cols = {t: ['label_key', 'label'] for t in cd.REGION_TABLES} if region_cols is None \
@@ -196,6 +199,12 @@ class Fake:
             return _cp("", 1, "psql boom")
         if self.psql_out is not None:
             return _cp(self.psql_out)
+        if "'held_tbl'" in sql or "'held'" in sql:
+            self.held_sql.append(sql)
+            if "'held_tbl'" in sql:
+                return _cp(f"held_tbl\t{'true' if self.held is not None else 'false'}\t\t\nend\t\t\t\n")
+            lines = [f"held\t{i}\t{'true' if a else 'false'}\t{d}" for i, a, d in self.held]
+            return _cp("\n".join(lines + ["end\t\t\t"]) + "\n")
         if "'rg_col'" in sql:
             self.region_sql.append(sql)
             if self.fail == "region":
@@ -460,6 +469,135 @@ def test_a_nation_only_policy_has_nothing_to_check_but_undeclared_keys_still_cou
     assert listed(so) == [("asset_declaration", "A1", "colour", "undeclared_key")]
 
 
+# --- a key a held, not-active policy declares is waiting for activation -------------
+
+HELD_ID = "urn:oid:1.3.6.1.4.1.32473.9"
+HELD_DIM = {"name": "data_rights_holder", "type": "restrictive", "vocabulary": ["H1", "H2"],
+            "owner": "rights-steward", "has_author": False}
+
+
+def _held_decl(pid=HELD_ID, dims=(HELD_DIM,)):
+    return json.dumps({"policy_id": pid, "dimensions": list(dims)})
+
+
+def _held_run(tmp_path, capsys, rows, held, policy="nation", *flags):
+    p = POLICIES / "policy-nation-only.json"
+    fake = Fake(rows, ALL_DEPS, held=held)
+    return fake, *go(tmp_path, p, fake, *flags, capsys=capsys)
+
+
+def test_a_held_not_active_policy_declaring_the_key_makes_it_awaiting_and_exits_0(tmp_path, capsys):
+    fake, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+                                       [(HELD_ID, False, _held_decl())], "nation", "--before-activation")
+    assert code == 0
+    assert "summary\tawaiting\t1\tphase=before_activation" in so.splitlines()
+    assert "still waiting after activation" not in so
+    assert result_json(out)["phase"] == "before_activation" and result_json(out)["awaiting_count"] == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "declared_awaiting_activation")]
+    r = result_json(out)
+    assert r["held_awaiting_policy_ids"] == [HELD_ID]
+    assert r["counts_by_verdict"] == {"declared_awaiting_activation": 1}
+    assert "declared_awaiting_activation" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_a_waiting_key_without_the_flag_is_a_failure_after_activation(tmp_path, capsys):
+    _, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+                                    [(HELD_ID, False, _held_decl())])
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "declared_awaiting_activation")]
+    assert "summary\tawaiting\t1\tphase=after_activation" in so.splitlines()
+    assert f"still waiting after activation: 1 key(s); held policy ids: {HELD_ID}" in so.splitlines()
+    assert result_json(out)["phase"] == "after_activation"
+
+
+def test_the_flag_with_no_waiting_key_says_zero(tmp_path, capsys):
+    _, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1")], [(HELD_ID, False, _held_decl())],
+                                    "nation", "--before-activation")
+    assert code == 0
+    assert "summary\tawaiting\t0\tphase=before_activation" in so.splitlines()
+
+
+HELD_ID2 = "urn:oid:1.3.6.1.4.1.32473.8"
+OWN_ID = "urn:oid:1.3.6.1.4.1.32473.1"
+
+
+@pytest.mark.parametrize("flags", [(), ("--before-activation",)])
+def test_two_held_policies_stop_the_run_and_name_both(tmp_path, capsys, flags):
+    _, code, out, so, err = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+        [(HELD_ID, False, _held_decl()), (HELD_ID2, False, _held_decl(HELD_ID2, (HELD_DIM,)))],
+        "nation", *flags)
+    assert code == 3 and not out.exists()
+    assert f"held_policies_several: {HELD_ID2},{HELD_ID}" in err
+    assert "rights-steward" not in so + err and "H2" not in so + err
+
+
+def test_one_held_id_plus_the_policy_files_own_id_is_not_several(tmp_path, capsys):
+    _, code, out, so, err = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+        [(HELD_ID, False, _held_decl()), (OWN_ID, False, _held_decl(OWN_ID))], "nation", "--before-activation")
+    assert code == 0, err
+    assert result_json(out)["held_awaiting_policy_ids"] == [HELD_ID]
+
+
+def test_the_active_row_plus_one_held_row_is_not_several(tmp_path, capsys):
+    _, code, out, so, err = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+        [(HELD_ID, False, _held_decl()), (HELD_ID2, True, _held_decl(HELD_ID2))], "nation", "--before-activation")
+    assert code == 0, err
+    assert result_json(out)["held_awaiting_policy_ids"] == [HELD_ID]
+
+
+def test_a_held_policy_does_not_excuse_a_value_outside_its_vocabulary(tmp_path, capsys):
+    _, code, _, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H9"]})],
+                                  [(HELD_ID, False, _held_decl())])
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "undeclared_key")]
+
+
+def test_a_key_no_held_policy_declares_stays_undeclared(tmp_path, capsys):
+    _, code, _, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"colour": ["H1"]})],
+                                  [(HELD_ID, False, _held_decl())])
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "colour", "undeclared_key")]
+
+
+def test_no_held_table_is_as_before(tmp_path, capsys):
+    fake, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})], None)
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "undeclared_key")]
+    assert result_json(out)["held_awaiting_policy_ids"] == []
+    assert len(fake.held_sql) == 1
+
+
+@pytest.mark.parametrize("pid,active", [(HELD_ID, True), ("urn:oid:1.3.6.1.4.1.32473.1", False)])
+def test_the_active_row_and_the_policy_files_own_id_are_not_used(tmp_path, capsys, pid, active):
+    _, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+                                    [(pid, active, _held_decl(pid))])
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "undeclared_key")]
+    assert result_json(out)["held_awaiting_policy_ids"] == []
+
+
+@pytest.mark.parametrize("text", ["not json", "{}", json.dumps({"policy_id": "x", "dimensions": [{"name": "k"}]}),
+                                  json.dumps({"policy_id": "x", "dimensions": [
+                                      {**HELD_DIM, "vocabulary": ["SECRETBODY"], "has_author": "yes"}]})])
+def test_an_unreadable_held_declaration_is_exit_3_and_its_body_is_not_printed(tmp_path, capsys, text):
+    _, code, out, so, err = _held_run(tmp_path, capsys, [asset("A1")], [(HELD_ID, False, text)])
+    assert code == 3 and not out.exists()
+    assert f"{HELD_ID}: held_declaration_unreadable" in err
+    assert "SECRETBODY" not in so + err and "not json" not in so + err
+
+
+def test_the_held_value_is_never_printed_or_written(tmp_path, capsys):
+    _, code, out, so, err = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+                                      [(HELD_ID, False, _held_decl())], "nation", "--before-activation")
+    assert code == 0
+    for text in (so, err, (out / "census.json").read_text(encoding="utf-8"),
+                 (out / "census.md").read_text(encoding="utf-8")):
+        assert "H1" not in text and "H2" not in text and "rights-steward" not in text
+
+
 # --- A7.4: a site declaration needs the flag ------------------------------------
 
 def test_a_site_declaration_stating_the_value_is_cannot_state_without_the_flag_and_stated_with_it(tmp_path, pol, capsys):
@@ -693,9 +831,9 @@ def test_every_store_read_runs_inside_the_wrapper_and_counts_are_their_own_trans
         assert c[-1].count("BEGIN") == 1 and c[-1].count("COMMIT") == 1
         assert not re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|DROP|CREATE|TRUNCATE|COPY)\b", c[-1])
     kinds = ["count" if "'count'" in c[-1] else "census" if "'asset'" in c[-1]
-             else "universe" if "'uni'" in c[-1] else "shape" for c in psql]
+             else "universe" if "'uni'" in c[-1] else "held" if "'held_tbl'" in c[-1] else "shape" for c in psql]
     assert kinds == ["shape", "count", "count", "census", "universe", "universe", "universe",
-                     "shape", "count", "count"]  # + the no-body shape read
+                     "shape", "held", "count", "count"]  # + the no-body shape read, the held-table read
     assert kinds.count("census") == 1
     assert "FROM asset_declaration" in psql[3][-1] and "FROM site_declaration" in psql[3][-1]
     assert [re.search(r"FROM (\w+)", c[-1]).group(1) for c in psql[4:7]] == [t for t, _ in cd.UNIVERSE_TABLES]
@@ -1074,8 +1212,8 @@ def test_the_no_body_read_sits_between_the_census_and_the_after_counts(tmp_path,
     go(tmp_path, pol, fake, capsys=capsys)
     sqls = [c[-1] for c in fake.calls if "psql" in c]
     tags = ["nb" if "'nb_" in q else "census" if "'asset'" in q else "count" if "'count'" in q
-            else "uni" if "'uni'" in q else "shape" for q in sqls]
-    assert tags == ["shape", "count", "census", "uni", "uni", "uni", "nb", "nb", "count"]
+            else "uni" if "'uni'" in q else "held" if "'held_tbl'" in q else "shape" for q in sqls]
+    assert tags == ["shape", "count", "census", "uni", "uni", "uni", "nb", "nb", "held", "count"]
 
 
 
@@ -1799,15 +1937,43 @@ def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys)
         run = _PgRun(dsn, ALL_DEPS)
         code, out, so, err = go(tmp_path, pol, run, "--site-dims-read", capsys=capsys)
         assert code == 1, err
-        # 11: shape, counts before (2 tables), census, the asset universe (3 store tables), no-body shape and
-        # counts (C-3), counts after (2); all READ ONLY.
-        assert len(run.sqls) == 11 and all("READ ONLY" in s for s in run.sqls)
+        # 13: shape, counts before (2 tables), census, the asset universe (3 store tables), no-body shape and
+        # counts (C-3), the held table's existence and rows, counts after (2); all READ ONLY.
+        assert len(run.sqls) == 13 and all("READ ONLY" in s for s in run.sqls)
         assert _state_of_every_table(dsn) == before
         counts = {"asset_declaration": len(PG_ASSETS), "site_declaration": len(PG_SITES)}
         assert result_json(out)["row_counts"] == {"before": counts, "after": counts, "changed": []}
         assert ("asset_declaration", "pa_null", "data_rights_holder", "no_value") in listed(so)
         assert ("site_declaration", "ps_rule_none", "data_rights_holder", "no_value") in listed(so)
         assert ("site_declaration", "ps_logistics", "data_rights_holder", "dims_not_carried") in listed(so)
+    finally:
+        _psql_at(admin, f"DROP DATABASE IF EXISTS {name}")
+
+
+@requires_pg
+def test_pg_a_held_not_active_policy_makes_the_holder_awaiting_and_the_run_exit_0(tmp_path, pol_nation_only, capsys):
+    """The whole script over a real label_policy_held pair: the nation-only policy active, the
+    two-dimension one held. One asset states a holder; the census lists it as awaiting, exit 0."""
+    admin = __import__("os").environ["OPENDDIL_TEST_PG_DSN"]
+    name = "census_held_awaiting"
+    dsn = admin.rsplit("/", 1)[0] + "/" + name
+    assert _psql_at(admin, f"CREATE DATABASE {name}").returncode == 0
+    try:
+        sql = tmp_path / "setup.sql"
+        sql.write_bytes(("\\set ON_ERROR_STOP 1\nBEGIN;\n" + lbv._chain(True, None) + "\n"
+                         + _asset_row("pa_holder", {"data_rights_holder": ["H1"]}) + "\n"
+                         + lbv._held(lbv._decl("nation_only"), True) + "\n"
+                         + lbv._held(lbv._decl("nation_rights"), False) + "\nCOMMIT;\n").encode("utf-8"))
+        p = subprocess.run(["psql", "-X", "-q", "-d", dsn, "-f", str(sql)],
+                           capture_output=True, text=True, encoding="utf-8", timeout=180)
+        assert p.returncode == 0, p.stderr
+        run = _PgRun(dsn, ALL_DEPS)
+        code, out, so, err = go(tmp_path, pol_nation_only, run, "--before-activation", capsys=capsys)
+        assert code == 0, err
+        assert all("READ ONLY" in s for s in run.sqls)
+        assert listed(so) == [("asset_declaration", "pa_holder", "data_rights_holder",
+                               "declared_awaiting_activation")]
+        assert result_json(out)["held_awaiting_policy_ids"] == ["urn:oid:1.3.6.1.4.1.32473.2"]
     finally:
         _psql_at(admin, f"DROP DATABASE IF EXISTS {name}")
 
@@ -2309,3 +2475,12 @@ def test_u_only_ids_table_names_and_the_registry_edge_are_printed(tmp_path, pol,
     text = so + err + (out / "census.json").read_text(encoding="utf-8") + (out / "census.md").read_text(encoding="utf-8")
     for v in SECRET_VALUES:
         assert v not in text, v
+
+
+def test_two_held_policies_stop_a_gate_run_too(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID,
+                    held=[(HELD_ID, False, _held_decl()), (HELD_ID2, False, _held_decl(HELD_ID2))])
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 3 and not out.exists()
+    assert f"held_policies_several: {HELD_ID2},{HELD_ID}" in err
+    assert "gate\t" not in so
