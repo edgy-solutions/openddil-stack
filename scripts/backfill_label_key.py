@@ -29,9 +29,16 @@ A row whose nation does not compile gets no key and stays NULL, as in the 17;
 
 TWO INVOCATIONS, NEVER ONE
     python scripts/backfill_label_key.py --count --helm-dir ../openddil-helm -n NS --pod POD
-        reads only. Prints, per table, the rows the backfill would rewrite:
-        the input to the prediction (rows per table and the shape bytes
-        expected). Writes nothing.
+        reads only. Prints two blocks, reported separately. The first is, per
+        table, the rows the backfill would rewrite (rows per table), then
+        "total": the input to the prediction. The second is, per table, as
+        "release_only <table> <n>", then "release_only_total": the rows the
+        backfill does not rewrite (no nation, so the trigger's predicate skips
+        them) that carry a non-empty release list. They are shown so the
+        operator sees them, and does not read "0 to rewrite" as "nothing
+        unkeyed". The exit code is 0 whatever either block counts. Writes
+        nothing. This same --count is the one the runbook uses before the
+        backfill and again at the final check, so both get the second block.
     python scripts/backfill_label_key.py         --helm-dir ../openddil-helm -n NS --pod POD
         writes. Run it only after the prediction is confirmed.
 
@@ -132,6 +139,12 @@ def lit(value) -> str:
 def count_sql(table: str) -> str:
     return (f"SELECT count(*) FROM {ident(table)} "
             "WHERE label_key IS NULL AND originator_nation IS NOT NULL")
+
+
+def release_only_count_sql(table: str) -> str:
+    return (f"SELECT count(*) FROM {ident(table)} "
+            "WHERE label_key IS NULL AND originator_nation IS NULL "
+            "AND cardinality(releasable_to) > 0")
 
 
 def columns_sql() -> str:
@@ -313,6 +326,12 @@ def step_count(kube: Kube, out=None) -> int:
         total += n
         out.write(f"{table}\t{n}\n")
     out.write(f"total\t{total}\n")
+    ro_total = 0
+    for table, _ in ALL_TABLES:
+        n = int(kube.psql(release_only_count_sql(table)).strip())
+        ro_total += n
+        out.write(f"release_only\t{table}\t{n}\n")
+    out.write(f"release_only_total\t{ro_total}\n")
     return EXIT_OK
 
 
