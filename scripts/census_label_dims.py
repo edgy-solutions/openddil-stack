@@ -48,9 +48,12 @@ VERDICTS, one line per declaration and dimension that is not stated:
                        the dimension. Still listed; not an open gap.
     undeclared_key     dims holds a key the policy does not declare.
     declared_awaiting_activation
-                       a key the policy does not declare, whose value a policy held at this
-                       tier but not active (newest label_policy_held row of that id) states.
-                       Still listed; not an open gap.
+                       a key the policy does not declare, whose value the one policy held at
+                       this tier but not active (newest label_policy_held row of that id)
+                       states. There is at most one held policy: more than one is a refusal
+                       (held_policies_several, exit 3). Still listed. A waiting key is an open
+                       gap (exit 1) unless --before-activation says the adopted policy is held
+                       but not yet active here; the summary line awaiting names the phase.
     dims_not_carried   a site declaration that covers only logistics or spares
                        records, which carry no dimension: nation alone decides
                        them. It is listed, not skipped, and it counts for exit 1, unless the accepted list covers it.
@@ -526,10 +529,13 @@ HELD_SQL = ("SELECT 'held', policy_id::text, active::text, declaration::text FRO
 
 
 def read_held(kube: ReadKube, own_id: str) -> tuple[list[str], tuple]:
-    """(ids, declarations) of the policies held here and not active: the newest
+    """(ids, declarations) of the policy held here and not active: the newest
     label_policy_held row per policy id, leaving out the active one and the
-    policy file's own id. No table, no policies. A declaration that does not
-    parse is a refusal that names the id and never the body."""
+    policy file's own id. No table, no policies. Every newest row's declaration
+    is parsed, the active row's too, so an unreadable active declaration is also
+    held_declaration_unreadable (exit 3); the refusal names the id and never the
+    body. More than one such held id is a refusal (held_policies_several, exit 3)
+    that names them: the census decides under one held policy."""
     rows = store_read(kube, HELD_EXISTS_SQL, 4, "label_policy_held shape")
     if [r[0] for r in rows] != ["held_tbl"] or rows[0][1] not in ("true", "false"):
         raise Refusal("label_policy_held shape: unexpected result")
@@ -546,6 +552,9 @@ def read_held(kube: ReadKube, own_id: str) -> tuple[list[str], tuple]:
         if active == "false" and pid != own_id:
             found.append((pid.encode("utf-8"), pid, decl))
     found.sort(key=lambda x: x[0])
+    if len(found) > 1:
+        raise Refusal("held_policies_several: " + ",".join(sorted(clean(f[1], 64) for f in found))
+                      + ": the census decides under one held policy; name which one is adopted")
     return [f[1] for f in found], tuple(f[2] for f in found)
 
 
@@ -1075,7 +1084,9 @@ def not_running_rule(decls: list[dict], policy, rule: dict) -> list[dict]:
 
 
 def _held_verdict(key: str, dims, held: tuple) -> str:
-    """AWAITING when the first held declaration with this key states its value; else UNDECLARED."""
+    """AWAITING when the held policy (at most one; more is a refusal in read_held) declares this
+    key and states its value; else UNDECLARED. A waiting key is a gap unless the run is
+    --before-activation."""
     if key == "<invalid-name>":
         return UNDECLARED
     try:
@@ -1281,8 +1292,9 @@ def write_files(out_dir: pathlib.Path, result: dict) -> None:
 def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
                accepted: tuple | None = None, rule: dict | None = None,
                policy_ids: frozenset | None = None,
-               excepted: frozenset = frozenset()) -> tuple[dict, int]:
-    """Read, judge and print. `rule` is the accepted list's signed sidecar rule;
+               excepted: frozenset = frozenset(), before_activation: bool = False) -> tuple[dict, int]:
+    """Read, judge and print. A key still waiting (AWAITING) is an open gap unless
+    `before_activation`. `rule` is the accepted list's signed sidecar rule;
     `policy_ids` its signed policy ids (None: no list, no check); `excepted` the
     asset ids its undeclared-assets section names."""
     out = out or sys.stdout
@@ -1348,7 +1360,15 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
         out.write(f"summary\tno_body\t{t}\t{v['state']}\trows={dash(v['rows'])}\t"
                   f"no_body={dash(v['no_body'])}\tbody_under_store_id={dash(v['body_under_store_id'])}\n")
     out.write(f"summary\tno_body\tlabel_policy\t{no_body['label_policy']}\n")
-    open_gaps = [j for j in result["not_stated"] if j["verdict"] not in (NOT_CARRIED_ACCEPTED, COVERED, RULE_ACCEPTED, AWAITING)]
+    closed = (NOT_CARRIED_ACCEPTED, COVERED, RULE_ACCEPTED) + ((AWAITING,) if before_activation else ())
+    open_gaps = [j for j in result["not_stated"] if j["verdict"] not in closed]
+    waiting = sum(1 for j in result["not_stated"] if j["verdict"] == AWAITING)
+    result["phase"] = "before_activation" if before_activation else "after_activation"
+    result["awaiting_count"] = waiting
+    out.write(f"summary\tawaiting\t{waiting}\tphase={result['phase']}\n")
+    if waiting and not before_activation:
+        out.write(f"still waiting after activation: {waiting} key(s); held policy ids: "
+                  f"{','.join(clean(i, 64) for i in sorted(held_ids))}\n")
     return result, (EXIT_SOME if open_gaps or ua["counts_by_verdict"][ASSET_UNDECLARED] else EXIT_OK)
 
 
@@ -1514,6 +1534,9 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
                     help="Part B is rolled and HELD at this tier: judge site declarations by their dims")
     ap.add_argument("--accepted-list", help="the project owner's signed list of tables that may be "
                     "nation-only (C-1); only dims_not_carried on those tables is accepted")
+    ap.add_argument("--before-activation", action="store_true",
+                    help="the adopted policy is held but not yet active here: a key a held policy "
+                    "declares is waiting, not a gap")
     ap.add_argument("--gate", action="store_true",
                     help="refuse (exit 4) when the no-body ids of the store, the stamp and the PEP differ")
     ap.add_argument("--stamp-deployment", action="append", metavar="NAME[/CONTAINER]",
@@ -1549,7 +1572,8 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
         rule = load_sidecar_rule(args.accepted_list) if args.accepted_list else None
         excepted = load_undeclared_exceptions(args.accepted_list) if args.accepted_list else frozenset()
         result, code = run_census(kube, policy, sha, args.site_dims_read, accepted=accepted, rule=rule,
-                                  policy_ids=list_ids, excepted=excepted)
+                                  policy_ids=list_ids, excepted=excepted,
+                                  before_activation=args.before_activation)
         if accepted is not None:
             sys.stdout.write(f"summary\taccepted_list\tsha256={accepted[1]}\t"
                              f"tables={','.join(sorted(accepted[0]))}\t"

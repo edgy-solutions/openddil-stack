@@ -480,21 +480,72 @@ def _held_decl(pid=HELD_ID, dims=(HELD_DIM,)):
     return json.dumps({"policy_id": pid, "dimensions": list(dims)})
 
 
-def _held_run(tmp_path, capsys, rows, held, policy="nation"):
+def _held_run(tmp_path, capsys, rows, held, policy="nation", *flags):
     p = POLICIES / "policy-nation-only.json"
     fake = Fake(rows, ALL_DEPS, held=held)
-    return fake, *go(tmp_path, p, fake, capsys=capsys)
+    return fake, *go(tmp_path, p, fake, *flags, capsys=capsys)
 
 
 def test_a_held_not_active_policy_declaring_the_key_makes_it_awaiting_and_exits_0(tmp_path, capsys):
     fake, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
-                                       [(HELD_ID, False, _held_decl())])
+                                       [(HELD_ID, False, _held_decl())], "nation", "--before-activation")
     assert code == 0
+    assert "summary\tawaiting\t1\tphase=before_activation" in so.splitlines()
+    assert "still waiting after activation" not in so
+    assert result_json(out)["phase"] == "before_activation" and result_json(out)["awaiting_count"] == 1
     assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "declared_awaiting_activation")]
     r = result_json(out)
     assert r["held_awaiting_policy_ids"] == [HELD_ID]
     assert r["counts_by_verdict"] == {"declared_awaiting_activation": 1}
     assert "declared_awaiting_activation" in (out / "census.md").read_text(encoding="utf-8")
+
+
+def test_a_waiting_key_without_the_flag_is_a_failure_after_activation(tmp_path, capsys):
+    _, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+                                    [(HELD_ID, False, _held_decl())])
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "declared_awaiting_activation")]
+    assert "summary\tawaiting\t1\tphase=after_activation" in so.splitlines()
+    assert f"still waiting after activation: 1 key(s); held policy ids: {HELD_ID}" in so.splitlines()
+    assert result_json(out)["phase"] == "after_activation"
+
+
+def test_the_flag_with_no_waiting_key_says_zero(tmp_path, capsys):
+    _, code, out, so, _ = _held_run(tmp_path, capsys, [asset("A1")], [(HELD_ID, False, _held_decl())],
+                                    "nation", "--before-activation")
+    assert code == 0
+    assert "summary\tawaiting\t0\tphase=before_activation" in so.splitlines()
+
+
+HELD_ID2 = "urn:oid:1.3.6.1.4.1.32473.8"
+OWN_ID = "urn:oid:1.3.6.1.4.1.32473.1"
+
+
+@pytest.mark.parametrize("flags", [(), ("--before-activation",)])
+def test_two_held_policies_stop_the_run_and_name_both(tmp_path, capsys, flags):
+    _, code, out, so, err = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+        [(HELD_ID, False, _held_decl()), (HELD_ID2, False, _held_decl(HELD_ID2, (HELD_DIM,)))],
+        "nation", *flags)
+    assert code == 3 and not out.exists()
+    assert f"held_policies_several: {HELD_ID2},{HELD_ID}" in err
+    assert "rights-steward" not in so + err and "H2" not in so + err
+
+
+def test_one_held_id_plus_the_policy_files_own_id_is_not_several(tmp_path, capsys):
+    _, code, out, so, err = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+        [(HELD_ID, False, _held_decl()), (OWN_ID, False, _held_decl(OWN_ID))], "nation", "--before-activation")
+    assert code == 0, err
+    assert result_json(out)["held_awaiting_policy_ids"] == [HELD_ID]
+
+
+def test_the_active_row_plus_one_held_row_is_not_several(tmp_path, capsys):
+    _, code, out, so, err = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
+        [(HELD_ID, False, _held_decl()), (HELD_ID2, True, _held_decl(HELD_ID2))], "nation", "--before-activation")
+    assert code == 0, err
+    assert result_json(out)["held_awaiting_policy_ids"] == [HELD_ID]
 
 
 def test_a_held_policy_does_not_excuse_a_value_outside_its_vocabulary(tmp_path, capsys):
@@ -540,7 +591,7 @@ def test_an_unreadable_held_declaration_is_exit_3_and_its_body_is_not_printed(tm
 
 def test_the_held_value_is_never_printed_or_written(tmp_path, capsys):
     _, code, out, so, err = _held_run(tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]})],
-                                      [(HELD_ID, False, _held_decl())])
+                                      [(HELD_ID, False, _held_decl())], "nation", "--before-activation")
     assert code == 0
     for text in (so, err, (out / "census.json").read_text(encoding="utf-8"),
                  (out / "census.md").read_text(encoding="utf-8")):
@@ -1917,7 +1968,7 @@ def test_pg_a_held_not_active_policy_makes_the_holder_awaiting_and_the_run_exit_
                            capture_output=True, text=True, encoding="utf-8", timeout=180)
         assert p.returncode == 0, p.stderr
         run = _PgRun(dsn, ALL_DEPS)
-        code, out, so, err = go(tmp_path, pol_nation_only, run, capsys=capsys)
+        code, out, so, err = go(tmp_path, pol_nation_only, run, "--before-activation", capsys=capsys)
         assert code == 0, err
         assert all("READ ONLY" in s for s in run.sqls)
         assert listed(so) == [("asset_declaration", "pa_holder", "data_rights_holder",
@@ -2424,3 +2475,12 @@ def test_u_only_ids_table_names_and_the_registry_edge_are_printed(tmp_path, pol,
     text = so + err + (out / "census.json").read_text(encoding="utf-8") + (out / "census.md").read_text(encoding="utf-8")
     for v in SECRET_VALUES:
         assert v not in text, v
+
+
+def test_two_held_policies_stop_a_gate_run_too(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=STORE_ID,
+                    held=[(HELD_ID, False, _held_decl()), (HELD_ID2, False, _held_decl(HELD_ID2))])
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake)
+    assert code == 3 and not out.exists()
+    assert f"held_policies_several: {HELD_ID2},{HELD_ID}" in err
+    assert "gate\t" not in so
