@@ -1,6 +1,6 @@
 -- 20261205000000_site_declaration.sql
--- DESIGN-2026-11-06-site-declaration section 1.2 (O1 to O5 ruled 2026-11-06),
--- with dims as DRAFT-SPEC-label-dims-site-and-census B1 adds it.
+-- The site declaration table (ruled 2026-11-06), with the dims column the
+-- label dimension census adds.
 --
 --   "public"."site_declaration"
 --       One row per declaration id: the latest record of the compacted topic

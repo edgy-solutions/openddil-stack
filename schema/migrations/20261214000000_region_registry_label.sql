@@ -1,7 +1,7 @@
 -- The region rollups and asset_registry carry a label in the store.
 --
 -- WHAT THIS IS
--- DESIGN-region-aggregates-label (lane 03, 14-17 Dec), store half. The
+-- Labels on region aggregates (14-17 Dec), store half. The
 -- aggregator now emits one class row per (region, full label), each carrying
 -- provenance.label (key and body; the nation value is the rollup form
 -- {"rollup": true, "release": [...]} and has no author, and no
@@ -179,7 +179,7 @@ END
 $fn$;
 
 COMMENT ON FUNCTION "public"."label_stamp_rollup"()
-  IS 'Region rollup stamp: a row with no label is nation mode and unchanged; a labelled class row is verified (key, rollup form, no originator, release matches releasable_to, declared dimensions, class equals key) or refused:<reason>. DESIGN-region-aggregates-label.';
+  IS 'Region rollup stamp: a row with no label is nation mode and unchanged; a labelled class row is verified (key, rollup form, no originator, release matches releasable_to, declared dimensions, class equals key) or refused:<reason>.';
 
 CREATE OR REPLACE FUNCTION "public"."label_stamp_registry"()
 RETURNS trigger
@@ -214,7 +214,7 @@ END
 $fn$;
 
 COMMENT ON FUNCTION "public"."label_stamp_registry"()
-  IS 'asset_registry stamp: with a held policy active, the label of the asset_declaration row by asset id, or refused:no_label_record; with none active, no label. DESIGN-region-aggregates-label.';
+  IS 'asset_registry stamp: with a held policy active, the label of the asset_declaration row by asset id, or refused:no_label_record; with none active, no label.';
 
 CREATE OR REPLACE FUNCTION "public"."label_stamp_correlation_follow"()
 RETURNS trigger

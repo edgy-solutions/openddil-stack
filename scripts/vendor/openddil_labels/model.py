@@ -1,8 +1,7 @@
 """Dimension and declaration model for labels.
 
 Implements ADR-0055 section 1 (a label is a set of declared dimensions: the
-four types, snake_case names by rule) and section 1a (no default anywhere):
-SPEC-labels.md, model.py.
+four types, snake_case names by rule) and section 1a (no default anywhere).
 
 Nothing calls this module yet.
 """

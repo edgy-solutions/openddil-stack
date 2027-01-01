@@ -3285,7 +3285,7 @@ table "label_policy" {
 # -----------------------------------------------------------------------------
 # label_policy_held -- the label policies this tier holds, one row per
 # declaration; the newest row of an id is current and at most one row is active
-# (DRAFT-DESIGN-first-dimension-slice section 5.2, migration 20261203000000).
+# (migration 20261203000000).
 # -----------------------------------------------------------------------------
 table "label_policy_held" {
   schema = schema.public

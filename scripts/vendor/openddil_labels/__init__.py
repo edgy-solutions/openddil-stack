@@ -1,8 +1,8 @@
 """openddil_labels: ADR-0055 labels as a set of declared dimensions.
 
-Implements the first slice of ADR-0055 (SPEC-labels.md): model, admission and
-the lk1 key, and the second slice (SPEC-labels-split.md): the §3a split and the
-downgrade record, and the third slice (ADR-0055 §2a/§2b): the lk2 key.
+Implements the first slice of ADR-0055: model, admission and the lk1 key, and
+the second slice: the §3a split and the downgrade record, and the third slice
+(ADR-0055 §2a/§2b): the lk2 key.
 
 Nothing calls this module yet.
 """

@@ -1,8 +1,7 @@
 """
 asset_declaration and asset_correlation carry the asset's full label:
-schema/migrations/20261213000000_declaration_correlation_label.sql, whose design
-is DESIGN-declarations-and-correlations-label. It needs 20261203000000
-(label_policy_held).
+schema/migrations/20261213000000_declaration_correlation_label.sql. It needs
+20261203000000 (label_policy_held).
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip). Each

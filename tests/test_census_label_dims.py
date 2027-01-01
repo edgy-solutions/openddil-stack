@@ -1,6 +1,6 @@
 """
 scripts/census_label_dims.py: the census of declarations that state no value for
-a dimension the policy declares (DRAFT-SPEC-label-dims-site-and-census, Part A).
+a dimension the policy declares.
 The checks of A7: 1 to 6 offline with the store and kubectl faked; 7 and 8
 against postgres when OPENDDIL_TEST_PG_DSN is set (skipped otherwise, exactly as
 tests/test_label_body_verify_sql.py skips; CI fails the job on any skip).

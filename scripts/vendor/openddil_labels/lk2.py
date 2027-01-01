@@ -3,7 +3,7 @@
 Implements ADR-0055 section 2a (more than one author, a rollup marker, or more
 than one dimension: the lk2 canonical form and key) and section 2b (the
 urn:oid: policy id, and the life member that rides in the body outside the
-key): SPEC-labels-lk2.md.
+key).
 
 The key compiler checks format only, never vocabulary. The key is a function of
 the policy id and the body alone, so verify_lk2 and the stack's SQL function

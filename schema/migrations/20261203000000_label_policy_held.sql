@@ -2,7 +2,8 @@
 -- label_key_stamp that reads them.
 --
 -- WHAT THIS IS
--- DRAFT-DESIGN-first-dimension-slice section 5.2 and the trigger part of 5.4.
+-- The label policies a tier holds, and the part of the key trigger that reads
+-- them.
 --
 --   "public"."label_policy_held"
 --       One row per declaration of a policy. A policy's current declaration is
@@ -73,7 +74,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS "label_policy_held_one_active"
   ON "public"."label_policy_held" ("active") WHERE "active";
 
 COMMENT ON TABLE "public"."label_policy_held"
-  IS 'Label policies this tier holds, one row per declaration; the newest row of an id is current, at most one row is active. DRAFT-DESIGN-first-dimension-slice section 5.2.';
+  IS 'Label policies this tier holds, one row per declaration; the newest row of an id is current, at most one row is active.';
 
 INSERT INTO "public"."label_policy_held"
   ("policy_id", "declared_at", "declaration", "exports_4774", "declared_by", "reason")
@@ -184,6 +185,6 @@ END
 $fn$;
 
 COMMENT ON FUNCTION "public"."label_key_stamp"()
-  IS 'With a body: verify it and keep or refuse it, counting the refusal. With no body: key from the two columns under label_policy.policy_id, whichever policy is active. DRAFT-DESIGN-first-dimension-slice sections 3.5 and 5.4.';
+  IS 'With a body: verify it and keep or refuse it, counting the refusal. With no body: key from the two columns under label_policy.policy_id, whichever policy is active.';
 
 COMMIT;

@@ -1,5 +1,5 @@
 -- 20261204000000_asset_declaration_history.sql
--- Ruled 2026-12-02 (DRAFT-DESIGN-first-dimension-slice sections 2.4 and 10.5):
+-- Ruled 2026-12-02:
 -- an amended asset declaration keeps its replaced records.
 --
 --   "public"."asset_declaration_history"

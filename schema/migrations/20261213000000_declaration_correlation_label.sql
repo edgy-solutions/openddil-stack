@@ -1,7 +1,7 @@
 -- asset_declaration and asset_correlation carry the asset's full label.
 --
 -- WHAT THIS IS
--- DESIGN-declarations-and-correlations-label (lane 03, 14-17 Dec). A declaration
+-- Labels on declarations and correlations (14-17 Dec). A declaration
 -- says who holds an asset, where it sits and what it is, so it is exactly as
 -- sensitive as the asset: its label is the label the ingest stamp makes from the
 -- same nation and dims under the same active policy. A correlation row (serial
@@ -272,7 +272,7 @@ END
 $fn$;
 
 COMMENT ON FUNCTION "public"."label_stamp_declaration"()
-  IS 'asset_declaration stamp: with a held policy active, label_compile of the nation and dims; refused:<reason> on no_key; with none active, label_key_stamp behaviour. DESIGN-declarations-and-correlations-label.';
+  IS 'asset_declaration stamp: with a held policy active, label_compile of the nation and dims; refused:<reason> on no_key; with none active, label_key_stamp behaviour.';
 
 CREATE OR REPLACE FUNCTION "public"."label_stamp_correlation"()
 RETURNS trigger
@@ -395,7 +395,7 @@ END
 $fn$;
 
 COMMENT ON FUNCTION "public"."label_stamp_correlation"()
-  IS 'asset_correlation stamp: with a held policy active, the label of the asset_declaration row by asset id, or refused:no_label_record; with none active, label_key_stamp behaviour. DESIGN-declarations-and-correlations-label.';
+  IS 'asset_correlation stamp: with a held policy active, the label of the asset_declaration row by asset id, or refused:no_label_record; with none active, label_key_stamp behaviour.';
 
 CREATE OR REPLACE FUNCTION "public"."label_stamp_correlation_follow"()
 RETURNS trigger

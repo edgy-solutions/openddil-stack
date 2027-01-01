@@ -1,7 +1,6 @@
 """
 asset_declaration_history, asset_declaration.amend_reason and the widened source
-checks: schema/migrations/20261204000000_asset_declaration_history.sql, whose
-design is DRAFT-DESIGN-first-dimension-slice sections 2.4 and 10.5.
+checks: schema/migrations/20261204000000_asset_declaration_history.sql.
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip). Each
