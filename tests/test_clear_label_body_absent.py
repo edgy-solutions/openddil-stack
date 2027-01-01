@@ -119,7 +119,7 @@ def _store(counts=None, policy=(1, 0), after=None, have_cols=None, written=None)
     """counts: rows refused per table before the write; after: per table once
     the clear has run (default none); written: rows each clear batch reports."""
     state = {"cleared": False}
-    have = [t for t, _ in cl.TABLES] if have_cols is None else have_cols
+    have = [t for t, _ in getattr(cl.bf, "ALL_TABLES", cl.TABLES)] if have_cols is None else have_cols
 
     def responses(argv):
         sql = argv[-1]

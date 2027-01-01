@@ -23,7 +23,7 @@
 -- table without a check: DDL is transactional, and the new check admits every
 -- row the old one did. Splitting the file into two transactions would let a
 -- failed VALIDATE leave the file half applied, so the DROP statements carry
--- squawk-ignore for ban-drop-constraint and the VALIDATE statements for
+-- squawk ignore comment for ban-drop-constraint and the VALIDATE statements for
 -- constraint-missing-not-valid. lock_timeout 5 s fails the file cleanly if a
 -- table is held; statement_timeout 60 s bounds one validation.
 

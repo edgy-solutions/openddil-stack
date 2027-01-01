@@ -1,0 +1,25 @@
+{
+  "policy": {
+    "id": "urn:oid:2.25.116019009156311775364909311110877016344",
+    "policy_identifier": "second-lab nation-only",
+    "exports_4774": false,
+    "review_period": null,
+    "supersedes": null,
+    "declared_by": "nation-steward",
+    "declared_at": "2026-12-12T17:09:11Z",
+    "reason": "the policy every row with no label body is keyed under",
+    "dimensions": [
+      {
+        "name": "nation",
+        "type": "permissive",
+        "author": true,
+        "vocabulary": [
+          "ATL",
+          "BDR"
+        ],
+        "owner": "nation-steward",
+        "widen_roles": []
+      }
+    ]
+  }
+}

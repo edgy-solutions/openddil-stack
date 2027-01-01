@@ -41,6 +41,57 @@ def test_there_are_17_tables_and_failure_episodes_is_not_one():
     assert "failure_episodes" not in {t for t, _ in bf.TABLES}
 
 
+def test_failure_episodes_is_the_one_direct_table_and_runs_last():
+    assert bf.DIRECT_TABLES == (("failure_episodes", ("episode_id", "detected_at")),)
+    assert bf.ALL_TABLES == bf.TABLES + bf.DIRECT_TABLES
+    assert len(bf.ALL_TABLES) == 18
+
+
+def test_direct_batch_sql_assigns_key_and_body_together_and_registers_the_key():
+    sql = bf.direct_batch_sql("failure_episodes", ("episode_id", "detected_at"), None, 5000)
+    assert sql.startswith("WITH b AS")
+    assert "label_key IS NULL AND originator_nation IS NOT NULL" in sql
+    assert 'ORDER BY "episode_id", "detected_at" LIMIT 5000' in sql
+    # The functions the trigger calls, never a second compile.
+    assert '"public"."label_key_of"(x.originator_nation, x.releasable_to) AS new_key' in sql
+    assert '"public"."label_body_of"(x.originator_nation, x.releasable_to) AS new_label' in sql
+    # Both columns in one assignment (failure_episodes_label_pair), nothing else.
+    assert "SET label_key = k.new_key, label = k.new_label FROM k" in sql
+    assert sql.count("UPDATE") == 1 and "updated_at" not in sql
+    # A row with no key is left alone, and is not rewritten.
+    assert sql.count("k.new_key IS NOT NULL AND k.new_label IS NOT NULL") == 2
+    assert 'INSERT INTO "public"."label_registry" ("label_key", "label")' in sql
+    assert 'ON CONFLICT ("label_key") DO NOTHING' in sql
+    assert "> (" not in sql
+
+
+def test_direct_batch_sql_resumes_after_a_two_column_key_with_literals():
+    sql = bf.direct_batch_sql("failure_episodes", ("episode_id", "detected_at"),
+                              ["e'1", "2026-11-01T00:00:00+00:00"], 2)
+    assert """AND ("episode_id", "detected_at") > ('e''1', '2026-11-01T00:00:00+00:00')""" in sql
+    assert "LIMIT 2" in sql
+    with pytest.raises(ValueError):
+        bf.direct_batch_sql("failure_episodes", ("episode_id", "detected_at"), ["e1"], 2)
+
+
+def test_direct_batch_result_is_read_by_the_same_parser():
+    done, window, last = bf.parse_batch('1\t2\t["e1", "2026-11-01T00:00:00+00:00"]\n', 2)
+    assert (done, window, last) == (1, 2, ["e1", "2026-11-01T00:00:00+00:00"])
+
+
+def test_plan_batches_uses_the_statement_builder_it_is_given():
+    seen = []
+
+    def runner(sql):
+        seen.append(sql)
+        return "0\t0\t\n"
+
+    bf.plan_batches(runner, "failure_episodes", ("episode_id", "detected_at"), 5,
+                    make_sql=bf.direct_batch_sql)
+    assert len(seen) == 1 and "label_key_of" in seen[0]
+    assert "SET originator_nation" not in seen[0]
+
+
 def test_default_batch_is_5000():
     assert bf.BATCH_SIZE == 5000
     assert "LIMIT 5000" in bf.batch_sql("inventory_items", ("id",), None)
@@ -201,7 +252,7 @@ def test_psql_failure_is_a_refusal():
 
 
 def _store(have_cols=None, policy_rows=1, counts=None):
-    have = [t for t, _ in bf.TABLES] if have_cols is None else have_cols
+    have = [t for t, _ in bf.ALL_TABLES] if have_cols is None else have_cols
 
     def responses(argv):
         sql = argv[-1]
@@ -220,14 +271,16 @@ def _store(have_cols=None, policy_rows=1, counts=None):
 
 def test_count_mode_prints_per_table_rows_and_writes_nothing():
     calls = []
-    kube = _kube(_store(counts={"inventory_items": 12, "asset_fielding": 3}), calls)
+    kube = _kube(_store(counts={"inventory_items": 12, "asset_fielding": 3,
+                                "failure_episodes": 4}), calls)
     out = io.StringIO()
     assert bf.step_count(kube, out) == bf.EXIT_OK
     lines = out.getvalue().splitlines()
     assert lines[0] == "inventory_items\t12"
     assert "asset_fielding\t3" in lines
-    assert lines[-1] == "total\t15"
-    assert len(lines) == 18
+    assert lines[-2] == "failure_episodes\t4"
+    assert lines[-1] == "total\t19"
+    assert len(lines) == 19
     sent = " ".join(a[-1] for a in calls)
     assert not re.search(r"\b(UPDATE|INSERT|DELETE|ALTER|DROP)\b", sent)
 
@@ -237,6 +290,15 @@ def test_count_mode_refuses_when_the_migration_is_not_applied():
     with pytest.raises(bf.Refusal) as e:
         bf.step_count(kube, io.StringIO())
     assert "asset_cm_state" in e.value.reason and "not applied" in e.value.reason
+    assert "failure_episodes" in e.value.reason
+
+
+def test_a_store_without_the_failure_episodes_columns_is_refused():
+    have = [t for t, _ in bf.TABLES]
+    kube = _kube(_store(have_cols=have), [])
+    with pytest.raises(bf.Refusal) as e:
+        bf.step_write(kube, 5000, io.StringIO(), io.StringIO())
+    assert "label_key is missing on: failure_episodes" in e.value.reason
 
 
 def test_write_mode_refuses_with_no_policy_row_before_any_update():
@@ -256,8 +318,12 @@ def test_write_mode_runs_every_table_and_logs_per_table():
     lines = out.getvalue().splitlines()
     assert lines[0] == "inventory_items\tbatches=0\trows=0"
     assert lines[-1] == "total\trows=0"
+    assert lines[-2] == "failure_episodes\tbatches=0\trows=0"
     updates = [a for a in calls if a[-1].startswith("WITH b AS")]
-    assert len(updates) == 17
+    assert len(updates) == 18
+    assert ['"failure_episodes"' in a[-1] for a in updates] == [False] * 17 + [True]
+    assert "label_key_of" in updates[-1][-1]
+    assert not any("label_key_of" in a[-1] for a in updates[:17])
     assert all("SET lock_timeout = '5s'" in a for a in updates)
 
 
@@ -272,6 +338,7 @@ def test_write_mode_names_state_when_a_batch_fails():
     assert e.value.state["done_tables"] == ["inventory_items"]
     assert e.value.state["failed_table"] == "asset_cm_state"
     assert "asset_fielding" in e.value.state["not_attempted"]
+    assert e.value.state["not_attempted"][-1] == "failure_episodes"
 
 
 # --- guard and exit codes ----------------------------------------------------
