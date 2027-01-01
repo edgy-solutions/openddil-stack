@@ -1421,6 +1421,75 @@ table "region_wear_trends" {
   }
 }
 
+# region-withheld-tally — contributors a region rollup left out of every class
+# row, counted by reason (migration 20261224000000). One row per (region,
+# rollup). Counts only: no asset id, label, nation, factor or severity. The
+# sum function region_withheld_tally_sum(jsonb) and the name function
+# region_withheld_tally_names_ok(jsonb) are created by the migration; this file
+# declares no functions. The third check below calls the first: the map holds
+# whole, non-negative numbers and their sum equals withheld_total. The fifth
+# calls the second: every reason name is one lower-case letter followed by
+# up to 63 lower-case letters, digits or underscores.
+table "region_withheld_tally" {
+  schema = schema.public
+
+  column "region_id" {
+    type = text
+    null = false
+  }
+
+  column "rollup" {
+    type = text
+    null = false
+  }
+
+  column "withheld_by_reason" {
+    type    = jsonb
+    null    = false
+    default = "{}"
+  }
+
+  column "withheld_total" {
+    type = bigint
+    null = false
+  }
+
+  column "observed_at" {
+    type = timestamptz
+    null = false
+  }
+
+  column "updated_at" {
+    type    = timestamptz
+    null    = false
+    default = sql("now()")
+  }
+
+  primary_key {
+    columns = [column.region_id, column.rollup]
+  }
+
+  check "region_withheld_tally_region_id_check" {
+    expr = "region_id <> ''"
+  }
+
+  check "region_withheld_tally_rollup_check" {
+    expr = "rollup IN ('fleet_summary', 'top_factors', 'wear_trends')"
+  }
+
+  check "region_withheld_tally_total_check" {
+    expr = "region_withheld_tally_sum(withheld_by_reason) IS NOT NULL AND region_withheld_tally_sum(withheld_by_reason) = withheld_total"
+  }
+
+  check "region_withheld_tally_total_width_check" {
+    expr = "withheld_total BETWEEN 0 AND 4294967295"
+  }
+
+  check "region_withheld_tally_reason_name_check" {
+    expr = "region_withheld_tally_names_ok(withheld_by_reason)"
+  }
+}
+
 # Producer: openddil-projector capability_state handler, from the
 # `asset-capability-snapshot` Silver topic. Recipe v3 Sub-phase E.
 # Compaction key: asset_id. One row per asset holding the latest

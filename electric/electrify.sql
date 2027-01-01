@@ -98,6 +98,11 @@ BEGIN
 END
 $$;
 
+-- region_withheld_tally is left out of the publication on purpose: it is meant
+-- for a rollup's owner only, and nothing here keeps that. It joins the
+-- publication only together with a rule in code that keeps the read to the
+-- owner, and a test of that rule.
+
 -- Recipe v3 Sub-phase E: asset_capability_state (weapons-capability
 -- snapshots from source-specific producers, decomposed by their
 -- respective Bloblang into the canonical shape). Same idempotent ALTER

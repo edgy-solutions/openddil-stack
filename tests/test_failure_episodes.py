@@ -157,8 +157,16 @@ SITE_DECLARATION = {
     "20261205000000_site_declaration.sql": ["CREATE TABLE site_declaration"],
 }
 
+# Named exception, proposed in the same form (stack #43): the withheld-tally migration adds the tally table and nothing else the fence reports.
+REGION_WITHHELD_TALLY = {
+    "20261224000000_region_withheld_tally.sql": ["CREATE TABLE region_withheld_tally"],
+}
+
 # Every named exception. Each file is excluded from the real-tree check and pinned below to exactly its own list.
-EXCEPTIONS = {**LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY, **LABEL_POLICY_HELD, **ASSET_DECLARATION_HISTORY, **SITE_DECLARATION}
+EXCEPTIONS = {
+    **LABEL_KEY_COMPAT, **LABEL_BODY_VERIFY, **LABEL_POLICY_HELD, **ASSET_DECLARATION_HISTORY, **SITE_DECLARATION,
+    **REGION_WITHHELD_TALLY,
+}
 
 
 def _real_texts():
