@@ -114,6 +114,10 @@ jobs:
           echo "client major $c, server major $s, matrix $PG_MAJOR"
           [ "$c" = "$PG_MAJOR" ] && [ "$s" = "$PG_MAJOR" ]
           [ -n "$OPENDDIL_TEST_PG_DSN" ]
+      # tests-retest/ (scripts/retest_reads.py against four Postgres containers) is not
+      # collected here on purpose: it skips unless RETEST_MIGRATIONS_DIR is set, it starts
+      # containers, and it runs by hand under the lab lock. tests/test_retest_reads.py is
+      # its offline half and does run here.
       - name: Run tests (no skips allowed)
         run: pytest tests/ -v -rs --junitxml=pytest-results.xml
       - name: Fail on skipped tests
