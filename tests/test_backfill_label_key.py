@@ -104,6 +104,14 @@ def test_count_sql_is_the_backfill_predicate_and_read_only():
     assert not re.search(r"\b(UPDATE|INSERT|DELETE|ALTER|DROP)\b", sql)
 
 
+def test_release_only_count_sql_is_its_own_predicate_and_read_only():
+    sql = bf.release_only_count_sql("inventory_items")
+    assert sql == ('SELECT count(*) FROM "inventory_items" '
+                   "WHERE label_key IS NULL AND originator_nation IS NULL "
+                   "AND cardinality(releasable_to) > 0")
+    assert not re.search(r"\b(UPDATE|INSERT|DELETE|ALTER|DROP)\b", sql)
+
+
 def test_batch_sql_single_key_first_window():
     sql = bf.batch_sql("asset_cm_state", ("asset_id",), None, 5000)
     assert 'UPDATE "asset_cm_state" AS x SET originator_nation = x.originator_nation' in sql
@@ -251,7 +259,7 @@ def test_psql_failure_is_a_refusal():
         kube.psql("SELECT 1")
 
 
-def _store(have_cols=None, policy_rows=1, counts=None):
+def _store(have_cols=None, policy_rows=1, counts=None, release_only=None):
     have = [t for t, _ in bf.ALL_TABLES] if have_cols is None else have_cols
 
     def responses(argv):
@@ -262,7 +270,8 @@ def _store(have_cols=None, policy_rows=1, counts=None):
             return _cp(f"{policy_rows}\n")
         if sql.startswith("SELECT count(*) FROM \""):
             t = re.search(r'FROM "(\w+)"', sql).group(1)
-            return _cp(f"{(counts or {}).get(t, 0)}\n")
+            src = release_only if "originator_nation IS NULL" in sql else counts
+            return _cp(f"{(src or {}).get(t, 0)}\n")
         if sql.startswith("WITH b AS"):
             return _cp("0\t0\t\n")
         raise AssertionError(sql)
@@ -278,19 +287,38 @@ def test_count_mode_prints_per_table_rows_and_writes_nothing():
     lines = out.getvalue().splitlines()
     assert lines[0] == "inventory_items\t12"
     assert "asset_fielding\t3" in lines
-    assert lines[-2] == "failure_episodes\t4"
-    assert lines[-1] == "total\t19"
-    assert len(lines) == 19
+    assert lines[17] == "failure_episodes\t4"
+    assert lines[18] == "total\t19"
+    assert len(lines) == 38
     sent = " ".join(a[-1] for a in calls)
     assert not re.search(r"\b(UPDATE|INSERT|DELETE|ALTER|DROP)\b", sent)
 
 
+def test_count_mode_reports_release_only_rows_as_a_second_block():
+    kube = _kube(_store(counts={"inventory_items": 12, "failure_episodes": 4},
+                        release_only={"asset_fielding": 5, "failure_episodes": 2}), [])
+    out = io.StringIO()
+    assert bf.step_count(kube, out) == bf.EXIT_OK
+    lines = out.getvalue().splitlines()
+    assert lines[0] == "inventory_items\t12"
+    assert lines[18] == "total\t16"
+    tables = [t for t, _ in bf.ALL_TABLES]
+    block = lines[19:37]
+    assert [l.split("\t")[:2] for l in block] == [["release_only", t] for t in tables]
+    assert "release_only\tasset_fielding\t5" in block
+    assert block[-1] == "release_only\tfailure_episodes\t2"
+    assert lines[-1] == "release_only_total\t7"
+    assert len(lines) == 38
+
+
 def test_count_mode_refuses_when_the_migration_is_not_applied():
-    kube = _kube(_store(have_cols=["inventory_items"]), [])
+    calls = []
+    kube = _kube(_store(have_cols=["inventory_items"]), calls)
     with pytest.raises(bf.Refusal) as e:
         bf.step_count(kube, io.StringIO())
     assert "asset_cm_state" in e.value.reason and "not applied" in e.value.reason
     assert "failure_episodes" in e.value.reason
+    assert not any("count(*) FROM \"" in a[-1] for a in calls)
 
 
 def test_a_store_without_the_failure_episodes_columns_is_refused():

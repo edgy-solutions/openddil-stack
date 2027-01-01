@@ -597,6 +597,49 @@ def _episode(episode_id: str, detected_at: str, nation: str, release: list,
 
 
 @requires_pg
+def test_the_two_counts_each_see_only_their_own_rows():
+    """count_sql counts unkeyed rows with a nation; release_only_count_sql counts
+    unkeyed rows with no nation and a non-empty release list. inventory_items
+    takes a NULL nation; failure_episodes declares the column NOT NULL, so its
+    no-nation rows cannot exist and its release-only count is 0."""
+    mod = _backfill_module()
+    day = "2026-11-01T00:00:00+00:00"
+    script = "\n".join([
+        "\\set ON_ERROR_STOP 1", "BEGIN;", FRESH_GUARD, _chain(True), "",
+        # No policy row: nothing is keyed, so every row below stays unkeyed.
+        _ins("i_nation", "ATL", ["BDR"]),
+        _ins("i_release_only", None, ["BDR", "CRD"]),
+        _ins("i_neither", None, []),
+        _episode("ep-nation", day, "ATL", ["BDR"]),
+        _tag("inv", "(%s) ||| (%s)" % (mod.count_sql("inventory_items"),
+                                       mod.release_only_count_sql("inventory_items"))),
+        _tag("fe", "(%s) ||| (%s)" % (mod.count_sql("failure_episodes"),
+                                      mod.release_only_count_sql("failure_episodes"))),
+        "ROLLBACK;", "",
+    ])
+    proc = _run_psql(script)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    got = {}
+    for line in proc.stdout.splitlines():
+        if line:
+            p = line.split("\t")
+            got[p[0]] = p[1:]
+    assert got["inv"] == ["1", "1"]
+    assert got["fe"] == ["1", "0"]
+
+    # failure_episodes refuses a row with no nation at insert.
+    bad = "\n".join([
+        "BEGIN;", FRESH_GUARD, _chain(True),
+        "INSERT INTO failure_episodes (episode_id, detected_at, asset_id, cleared_at, "
+        "originator_nation, releasable_to, body_sha256) VALUES "
+        "('ep-x', %s, 'asset-1', %s, NULL, ARRAY['BDR']::text[], 'sha');" % (_lit(day), _lit(day)),
+        "ROLLBACK;", "",
+    ])
+    refused = _run_psql("\\set ON_ERROR_STOP 1\n" + bad)
+    assert refused.returncode != 0 and "not-null" in refused.stderr
+
+
+@requires_pg
 def test_failure_episodes_written_with_no_policy_are_keyed_by_the_backfill_as_the_trigger_would():
     """failure_episodes has no trigger. Rows closed while label_policy had no row
     hold no key; the script's direct batch statement keys them, in windows of 2
