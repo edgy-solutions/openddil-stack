@@ -127,9 +127,16 @@ the no-body policy id of the store (the label_policy row), of every Running pod 
 each stamp deployment and of every Running pod of each PEP deployment. Each pod's
 id is read from the no_body file of the index named by the container's inline
 OPENDDIL_LABEL_POLICY_SET (an absolute path); only that index and that one file
-are read, by cat through the same kubectl function. The gate passes when the
-store has a label_policy row and every id is equal to it; otherwise the result is
-no_body_id_mismatch (also when the store has no label_policy row). It also reads, in
+are read, by cat through the same kubectl function; the gate now reads each file
+in the index, not only no_body, and also prints each pod's active id (the policy id
+of the index's active file) and held ids (the ids of every file in its files), beside
+the store's (from label_policy_held, newest row per policy id; "absent" with no table,
+or no active row), with active_id_agree and held_ids_agree lines, yes or no. Those
+lines are reads for a person, to show a mismatch between a store written and mounts not
+yet rolled; they do not change the result. The gate passes when the
+store has a label_policy row and every no-body id is equal to it; otherwise the result is
+no_body_id_mismatch (also when the store has no label_policy row). A file of the index
+that cannot be read or parsed is gate_unreadable, naming the file, never its body. It also reads, in
 one read-only call, which of the three region tables (region_fleet_summary,
 region_top_factors, region_wear_trends) have both label_key and label columns; each
 without them must be on the accepted list's region section, else the result is
@@ -525,17 +532,19 @@ HELD_SQL = ("SELECT 'held', policy_id::text, active::text, declaration::text FRO
             "UNION ALL SELECT 'end', '', '', ''")
 
 
-def read_held(kube: ReadKube, own_id: str) -> tuple[list[str], tuple]:
-    """(ids, declarations) of the policies held here and not active: the newest
+def read_held(kube: ReadKube, own_id: str) -> tuple[list[str], tuple, list | None]:
+    """(ids, declarations, rows) of the policies held here and not active: the newest
     label_policy_held row per policy id, leaving out the active one and the
-    policy file's own id. No table, no policies. A declaration that does not
-    parse is a refusal that names the id and never the body."""
+    policy file's own id. No table, no policies. `rows` is every newest row as
+    (policy id, active), or None when the table is absent; the gate reads it. A
+    declaration that does not parse is a refusal that names the id and never the body."""
     rows = store_read(kube, HELD_EXISTS_SQL, 4, "label_policy_held shape")
     if [r[0] for r in rows] != ["held_tbl"] or rows[0][1] not in ("true", "false"):
         raise Refusal("label_policy_held shape: unexpected result")
     if rows[0][1] == "false":
-        return [], ()
+        return [], (), None
     found = []
+    every = []
     for tag, pid, active, text in store_read(kube, HELD_SQL, 4, "label_policy_held"):
         if tag != "held" or active not in ("true", "false"):
             raise Refusal("label_policy_held: unexpected result")
@@ -543,10 +552,11 @@ def read_held(kube: ReadKube, own_id: str) -> tuple[list[str], tuple]:
             decl = lk2.declaration_from_data(json.loads(text))
         except (ValueError, KeyError, TypeError, AttributeError):
             raise Refusal(f"{clean(pid, 64)}: held_declaration_unreadable")
+        every.append((pid, active == "true"))
         if active == "false" and pid != own_id:
             found.append((pid.encode("utf-8"), pid, decl))
     found.sort(key=lambda x: x[0])
-    return [f[1] for f in found], tuple(f[2] for f in found)
+    return [f[1] for f in found], tuple(f[2] for f in found), every
 
 
 def read_no_body(kube: ReadKube) -> dict:
@@ -1294,7 +1304,7 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
     decls, excluded = store_declarations(rows)
     universe = read_universe(kube)
     no_body = read_no_body(kube)
-    held_ids, held = read_held(kube, policy.policy_id)
+    held_ids, held, held_rows = read_held(kube, policy.policy_id)
     legacy = read_legacy(kube)
     after = read_counts(kube, tables)
     if policy_ids is not None:
@@ -1321,6 +1331,7 @@ def run_census(kube: ReadKube, policy, sha: str, site_dims_read: bool, out=None,
                           before, after, notes, accepted, no_body, rule, policy_ids)
 
     result["held_awaiting_policy_ids"] = sorted(held_ids)
+    result["_held_rows"] = held_rows  # for the gate; main() removes it before anything is written
     ua = judge_undeclared(universe, {d["id"] for d in decls if d["source"] == "asset_declaration"}, excepted)
     result["undeclared_assets"] = ua
 
@@ -1397,8 +1408,8 @@ def _gate_json(text: str, reason: str):
         raise Refusal(reason)
 
 
-def gate_no_body_name(index_text: str) -> str:
-    """The no_body file name of an index, under load_policy_set's rules and reasons."""
+def gate_index(index_text: str) -> dict:
+    """The index of a policy set, under load_policy_set's rules and reasons."""
     data = _gate_json(index_text, "policy_set_malformed")
     idx = data.get("policy_set") if isinstance(data, dict) and len(data) == 1 else None
     if not isinstance(idx, dict) or set(idx) != {"active", "no_body", "files"}:
@@ -1410,7 +1421,21 @@ def gate_no_body_name(index_text: str) -> str:
     for role in ("active", "no_body"):
         if not isinstance(idx[role], str) or idx[role] not in files:
             raise Refusal(f"policy_set_{role}_not_in_files")
-    return idx["no_body"]
+    return idx
+
+
+def gate_no_body_name(index_text: str) -> str:
+    """The no_body file name of an index."""
+    return gate_index(index_text)["no_body"]
+
+
+def gate_file_id(text: str) -> str:
+    """The policy id of any file of an index; no nation-only check."""
+    data = _gate_json(text, "policy_set_file_malformed")
+    try:
+        return lpf.policy_from_data(data).policy_id
+    except lpf.PolicyError:
+        raise Refusal("policy_set_file_invalid")
 
 
 def gate_no_body_id(text: str) -> str:
@@ -1427,10 +1452,12 @@ def gate_no_body_id(text: str) -> str:
 
 
 def run_gate(kube: ReadKube, store_id: str | None, accepted_sha: str, stamps: list[str],
-             peps: list[str], context: str, namespace: str, out=None) -> dict:
-    """Read the no-body id of every Running pod of each stamp and PEP deployment
-    and compare with the store's. A read that fails is a Refusal; a mismatch is
-    the returned result."""
+             peps: list[str], context: str, namespace: str, out=None, held_rows=None) -> dict:
+    """Read the no-body id, the active id and the held-id set of every Running pod of
+    each stamp and PEP deployment and compare the no-body id with the store's. The
+    active id and held ids are printed for a person; they do not change the result.
+    A read that fails is a Refusal; a mismatch is the returned result. `held_rows`
+    is read_held's third value."""
     out = out or sys.stdout
     deps = kube.get_json("deployments")
     pods = kube.get_json("pods")
@@ -1444,21 +1471,51 @@ def run_gate(kube: ReadKube, store_id: str | None, accepted_sha: str, stamps: li
                 if not names:
                     raise Refusal("no Running pod")
                 for pod in names:
-                    no_body = gate_no_body_name(kube.cat(pod, container, index))
-                    nb_path = posixpath.join(posixpath.dirname(index), no_body)
+                    idx = gate_index(kube.cat(pod, container, index))
+                    nb_path = posixpath.join(posixpath.dirname(index), idx["no_body"])
+                    ids = {idx["no_body"]: gate_no_body_id(kube.cat(pod, container, nb_path))}
+                    for f in idx["files"]:
+                        if f in ids:
+                            continue
+                        try:
+                            ids[f] = gate_file_id(kube.cat(pod, container, posixpath.join(posixpath.dirname(index), f)))
+                        except Refusal as r:
+                            raise Refusal(f"file {clean(f, 64)}: {r.reason}")
                     reads.append({"role": role, "deployment": name, "container": container, "pod": pod,
-                                  "no_body_id": gate_no_body_id(kube.cat(pod, container, nb_path))})
+                                  "no_body_id": ids[idx["no_body"]], "active_id": ids[idx["active"]],
+                                  "held_ids": sorted(set(ids.values()))})
             except Refusal as r:
                 raise Refusal(f"gate_unreadable: {role} {clean(name, 64)}: {r.reason}")
     ok = store_id is not None and all(r["no_body_id"] == store_id for r in reads)
+    s_active = s_held = None
+    if held_rows is not None:
+        actives = [p for p, a in held_rows if a]
+        s_active = clean(actives[0], 120) if len(actives) == 1 else None
+        s_held = sorted({clean(p, 120) for p, _a in held_rows})
+    reads = [{**r, "no_body_id": clean(r["no_body_id"], 120), "active_id": clean(r["active_id"], 120),
+              "held_ids": sorted(clean(i, 120) for i in r["held_ids"])} for r in reads]
     gate = {"result": GATE_PASS if ok else GATE_MISMATCH,
             "store": None if store_id is None else clean(store_id, 120),
-            "reads": [{**r, "no_body_id": clean(r["no_body_id"], 120)} for r in reads],
+            "store_active_id": s_active, "store_held_ids": s_held,
+            "reads": reads,
+            "active_id_agree": s_active is not None and all(r["active_id"] == s_active for r in reads),
+            "held_ids_agree": s_held is not None and all(r["held_ids"] == s_held for r in reads),
             "accepted_list_sha256": accepted_sha, "context": context, "namespace": namespace}
+    yn = lambda b: "yes" if b else "no"  # noqa: E731
     out.write(f"gate\tno_body_id\tstore\t{gate['store'] or 'absent'}\n")
-    for r in gate["reads"]:
+    for r in reads:
         out.write(f"gate\tno_body_id\t{r['role']}\t{r['deployment']}/{r['container']}\t{r['pod']}\t"
                   f"{r['no_body_id']}\n")
+    out.write(f"gate\tactive_id\tstore\t{s_active or 'absent'}\n")
+    for r in reads:
+        out.write(f"gate\tactive_id\t{r['role']}\t{r['deployment']}/{r['container']}\t{r['pod']}\t"
+                  f"{r['active_id']}\n")
+    out.write(f"gate\theld_ids\tstore\t{','.join(s_held) if s_held is not None else 'absent'}\n")
+    for r in reads:
+        out.write(f"gate\theld_ids\t{r['role']}\t{r['deployment']}/{r['container']}\t{r['pod']}\t"
+                  f"{','.join(r['held_ids'])}\n")
+    out.write(f"gate\tactive_id_agree\t{yn(gate['active_id_agree'])}\n")
+    out.write(f"gate\theld_ids_agree\t{yn(gate['held_ids_agree'])}\n")
     out.write(f"gate\taccepted_list_sha256\t{accepted_sha}\n")
     out.write(f"gate\tresult\t{gate['result']}\n")
     return gate
@@ -1554,6 +1611,7 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             sys.stdout.write(f"summary\taccepted_list\tsha256={accepted[1]}\t"
                              f"tables={','.join(sorted(accepted[0]))}\t"
                              f"policy_ids={','.join(sorted(list_ids))}\n")
+        held_rows = result.pop("_held_rows", None)
         gate = None
         if args.gate:
             # The region check runs first, so the no-body result stays the last gate line.
@@ -1562,7 +1620,8 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
                 else GATE_PASS
             sys.stdout.write(f"gate\tregion_result\t{region_result}\n")
             gate = run_gate(kube, result["no_body"]["label_policy_id"], accepted[1],
-                            args.stamp_deployment, args.pep_deployment, ctx, args.namespace)
+                            args.stamp_deployment, args.pep_deployment, ctx, args.namespace,
+                            held_rows=held_rows)
             gate["region"], gate["region_result"] = region, region_result
             result["gate"] = gate
         write_files(pathlib.Path(args.out), result)
