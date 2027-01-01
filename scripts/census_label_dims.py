@@ -136,7 +136,7 @@ where before only the no_body file was read), and the gate also prints each pod'
 of the index's active file) and held ids (the ids of every file in its files), beside
 the store's (from label_policy_held, newest row per policy id; "absent" with no table,
 or no active row), with active_id_agree and held_ids_agree lines: yes, no or "does not apply (reason)" (no
-label_policy_held table; no active row; no label_policy row; or the store's no-body policy
+label_policy_held table; no active row, or more than one ("the store has <n> active rows"); no label_policy row; or the store's no-body policy
 is not a label_policy_held row). Those
 lines are reads for a person, to show a mismatch between a store written and mounts not
 yet rolled; they do not change the result. The gate passes when the
@@ -1524,7 +1524,10 @@ def run_gate(kube: ReadKube, store_id: str | None, accepted_sha: str, stamps: li
         active_reason = held_reason = "no label_policy_held table"
     else:
         if s_active is None:
-            active_reason = "the store has no active row"
+            # more than one active row cannot happen where the schema's partial unique index
+            # label_policy_held_one_active exists; it can on a store without that index
+            n_active = sum(1 for _p, a in held_rows if a)
+            active_reason = f"the store has {n_active} active rows" if n_active > 1 else "the store has no active row"
         if store_id is None:
             held_reason = "the store has no label_policy row"
         elif clean(store_id, 120) not in s_held:

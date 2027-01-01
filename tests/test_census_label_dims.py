@@ -517,6 +517,18 @@ def test_the_flag_with_no_waiting_key_says_zero(tmp_path, capsys):
     assert "summary\tawaiting\t0\tphase=before_activation" in so.splitlines()
 
 
+def test_the_flag_with_a_waiting_key_and_another_gap_still_exits_1_and_lists_both(tmp_path, capsys):
+    _, code, out, so, _ = _held_run(
+        tmp_path, capsys, [asset("A1", {"data_rights_holder": ["H1"]}), asset("A2", {"colour": ["x"]})],
+        [(HELD_ID, False, _held_decl())], "nation", "--before-activation")
+    assert code == 1
+    assert listed(so) == [("asset_declaration", "A1", "data_rights_holder", "declared_awaiting_activation"),
+                          ("asset_declaration", "A2", "colour", "undeclared_key")]
+    assert "summary\tawaiting\t1\tphase=before_activation" in so.splitlines()
+    assert "still waiting after activation" not in so
+    assert result_json(out)["awaiting_count"] == 1
+
+
 HELD_ID2 = "urn:oid:1.3.6.1.4.1.32473.8"
 OWN_ID = "urn:oid:1.3.6.1.4.1.32473.1"
 
@@ -1452,6 +1464,34 @@ def test_gate_held_rows_and_no_active_row_make_the_active_line_not_apply(tmp_pat
     g = result_json(out)["gate"]
     assert g["active_id_agree"] is None and g["active_id_agree_reason"] == "the store has no active row"
     assert g["held_ids_agree"] is True
+
+
+def test_gate_two_active_held_rows_make_the_active_line_not_apply_and_the_result_is_unchanged(tmp_path, pol, capsys):
+    held = [(STORE_ID, True, _held_decl(STORE_ID)), (NNO_ID, True, _held_decl(NNO_ID))]
+    _, (code, out, so, err) = _gate_held(tmp_path, pol, capsys, held)
+    lines = _gate_lines(so)
+    why = "the store has 2 active rows"
+    assert code == 0 and ["gate", "result", "pass"] in lines
+    assert ["gate", "active_id_agree", f"does not apply ({why})"] in lines
+    assert ["gate", "held_ids_agree", "yes"] in lines
+    g = result_json(out)["gate"]
+    assert g["active_id_agree"] is None and g["active_id_agree_reason"] == why
+    assert g["store_active_id"] is None and g["result"] == "pass"
+
+
+def test_gate_no_label_policy_row_with_a_held_table_makes_the_held_line_not_apply(tmp_path, pol, capsys):
+    fake = GateFake(rows=GOOD_ROWS, nb_policy=None, held=_hrows(NNO_ID, STORE_ID),
+                    nb_tables={"asset_fielding": {"label": True, "rows": 4, "no_body": 2, "body": 1}})
+    flags = ["--gate", "--accepted-list", str(_accepted(tmp_path, policy_ids=[POL_ID])),
+             "--stamp-deployment", "stamp", "--pep-deployment", "pep"]
+    _, (code, out, so, err) = _gate(tmp_path, pol, capsys, fake, flags=flags)
+    lines = _gate_lines(so)
+    why = "the store has no label_policy row"
+    assert code == 4
+    assert ["gate", "held_ids_agree", f"does not apply ({why})"] in lines
+    g = result_json(out)["gate"]
+    assert g["held_ids_agree"] is None and g["held_ids_agree_reason"] == why
+    assert g["result"] == "no_body_id_mismatch" and g["store"] is None
 
 
 def test_gate_a_real_mismatch_where_both_lines_apply_says_no(tmp_path, pol, capsys):
