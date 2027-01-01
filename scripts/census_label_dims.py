@@ -129,10 +129,10 @@ NAME[/CONTAINER] and --pep-deployment NAME[/CONTAINER] (each repeatable), compar
 the no-body policy id of the store (the label_policy row), of every Running pod of
 each stamp deployment and of every Running pod of each PEP deployment. Each pod's
 id is read from the no_body file of the index named by the container's inline
-OPENDDIL_LABEL_POLICY_SET (an absolute path); only that index and that one file
-are read, by cat through the same kubectl function; the gate reads and parses each file
-in the index, not only no_body (one that cannot be read or parsed is gate_unreadable, exit 3,
-where before only the no_body file was read), and also prints each pod's active id (the policy id
+OPENDDIL_LABEL_POLICY_SET (an absolute path); the index and each file it names
+are read, by cat through the same kubectl function, and each is parsed, not only
+no_body (an index or file that cannot be read or parsed is gate_unreadable, exit 3,
+where before only the no_body file was read), and the gate also prints each pod's active id (the policy id
 of the index's active file) and held ids (the ids of every file in its files), beside
 the store's (from label_policy_held, newest row per policy id; "absent" with no table,
 or no active row), with active_id_agree and held_ids_agree lines: yes, no or "does not apply (reason)" (no
