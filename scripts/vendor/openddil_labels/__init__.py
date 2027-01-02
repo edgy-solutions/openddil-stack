@@ -1,8 +1,8 @@
 """openddil_labels: ADR-0055 labels as a set of declared dimensions.
 
-Implements the first slice of ADR-0055 (SPEC-labels.md): model, admission and
-the lk1 key, and the second slice (SPEC-labels-split.md): the §3a split and the
-downgrade record, and the third slice (ADR-0055 §2a/§2b): the lk2 key.
+Implements the first slice of ADR-0055: model, admission and the lk1 key, and
+the second slice: the §3a split and the downgrade record, and the third slice
+(ADR-0055 §2a/§2b): the lk2 key.
 
 Nothing calls this module yet.
 """
@@ -29,7 +29,17 @@ from .downgrade import (
     Downgrade,
     record_downgrade,
 )
-from .door import DIMS_MALFORMED, ROLE_NOT_NAMED_FOR_DIMENSION, DoorAccepted, DoorRefused, check_dims
+from .door import (
+    DIMS_MALFORMED,
+    DIMS_NOT_CARRIED,
+    ROLE_NOT_NAMED_FOR_DIMENSION,
+    VALUE_NOT_STEWARDED,
+    DoorAccepted,
+    DoorRefused,
+    check_dims,
+    check_site_dims,
+    check_site_withdrawal,
+)
 from .lk1 import NATION_RE, POLICY_RE, canonical_lk1, compile_lk1, generate_vectors, verify
 from .lk2 import (
     AUTHOR_EMPTY,
@@ -68,10 +78,14 @@ from .rollup import NO_LABEL, RollupClass, Split, admits_class, class_key, class
 
 __all__ = [
     "DIMS_MALFORMED",
+    "DIMS_NOT_CARRIED",
     "ROLE_NOT_NAMED_FOR_DIMENSION",
+    "VALUE_NOT_STEWARDED",
     "DoorAccepted",
     "DoorRefused",
     "check_dims",
+    "check_site_dims",
+    "check_site_withdrawal",
     "AUTHOR_EMPTY",
     "DECLARATION_NOT_LK2",
     "FORM_IS_LK1",

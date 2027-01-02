@@ -1,6 +1,6 @@
 """
 scripts/census_label_dims.py: the census of declarations that state no value for
-a dimension the policy declares (DRAFT-SPEC-label-dims-site-and-census, Part A).
+a dimension the policy declares.
 The checks of A7: 1 to 6 offline with the store and kubectl faked; 7 and 8
 against postgres when OPENDDIL_TEST_PG_DSN is set (skipped otherwise, exactly as
 tests/test_label_body_verify_sql.py skips; CI fails the job on any skip).
@@ -2090,7 +2090,7 @@ def test_pg_the_whole_script_leaves_every_table_as_it_was(tmp_path, pol, capsys)
     assert _psql_at(admin, f"CREATE DATABASE {name}").returncode == 0
     try:
         sql = tmp_path / "setup.sql"
-        sql.write_bytes(("\set ON_ERROR_STOP 1\nBEGIN;\n" + lbv._chain(True, None) + "\n" + _pg_setup()
+        sql.write_bytes(("\\set ON_ERROR_STOP 1\nBEGIN;\n" + lbv._chain(True, None) + "\n" + _pg_setup()
                          + "\nCOMMIT;\n").encode("utf-8"))
         p = subprocess.run(["psql", "-X", "-q", "-d", dsn, "-f", str(sql)],
                            capture_output=True, text=True, encoding="utf-8", timeout=180)

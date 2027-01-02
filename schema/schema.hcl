@@ -1271,6 +1271,25 @@ table "region_fleet_summary" {
     null = true
   }
 
+  # The class row's label (migration 20261214000000). NULL in nation mode. In
+  # label mode releasability_class holds label_key, and label_stamp_rollup()
+  # (trg_label_stamp_rollup) verifies the claim or sets refused:<reason>.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  # The policy of the body; NULL in nation mode and on a refused row.
+  column "label_declared_under" {
+    type = text
+    null = true
+  }
+
   column "updated_at" {
     type    = timestamptz
     null    = false
@@ -1307,6 +1326,25 @@ table "region_top_factors" {
 
   column "observed_at" {
     type = timestamptz
+    null = true
+  }
+
+  # The class row's label (migration 20261214000000). NULL in nation mode. In
+  # label mode releasability_class holds label_key, and label_stamp_rollup()
+  # (trg_label_stamp_rollup) verifies the claim or sets refused:<reason>.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  # The policy of the body; NULL in nation mode and on a refused row.
+  column "label_declared_under" {
+    type = text
     null = true
   }
 
@@ -1350,6 +1388,25 @@ table "region_wear_trends" {
 
   column "observed_at" {
     type = timestamptz
+    null = true
+  }
+
+  # The class row's label (migration 20261214000000). NULL in nation mode. In
+  # label mode releasability_class holds label_key, and label_stamp_rollup()
+  # (trg_label_stamp_rollup) verifies the claim or sets refused:<reason>.
+  column "label_key" {
+    type = text
+    null = true
+  }
+
+  column "label" {
+    type = jsonb
+    null = true
+  }
+
+  # The policy of the body; NULL in nation mode and on a refused row.
+  column "label_declared_under" {
+    type = text
     null = true
   }
 
@@ -2473,6 +2530,14 @@ table "asset_declaration" {
     columns = [column.label_key]
   }
 
+  # The policy that was active when the row was stamped (migration
+  # 20261213000000); NULL when none was. Set by label_stamp_declaration() and
+  # label_stamp_correlation(), which replace trg_label_key_stamp on this table.
+  column "label_declared_under" {
+    type = text
+    null = true
+  }
+
   # The declared dimensions other than nation, and the policy the door checked
   # them against (migration 20261202000000, DRAFT-DESIGN-first-dimension-slice
   # section 2.2). An absent key means nothing declared, never []. Nothing writes
@@ -2844,6 +2909,14 @@ table "asset_correlation" {
   index "idx_asset_correlation_label_key" {
     columns = [column.label_key]
   }
+
+  # The policy that was active when the row was stamped (migration
+  # 20261213000000); NULL when none was. Set by label_stamp_declaration() and
+  # label_stamp_correlation(), which replace trg_label_key_stamp on this table.
+  column "label_declared_under" {
+    type = text
+    null = true
+  }
 }
 
 table "asset_fielding" {
@@ -3011,8 +3084,10 @@ table "failure_episodes" {
     null = false
   }
 
-  # lk1 label key and body (DESIGN-2026-11-06 section 1.2), compiled at write by
-  # the projector with openddil_labels. Both NULL when there is no key.
+  # Label key and body. Verified, or compiled from the two nation columns when
+  # the writer sends none, by the trg_label_key_stamp trigger (migration
+  # 20261212000000) at every insert and update. Both NULL when this tier holds
+  # no policy; a refused label is label_key 'refused:<reason>' with label NULL.
   column "label_key" {
     type = text
     null = true
@@ -3060,11 +3135,11 @@ table "failure_episodes" {
   }
 
   check "failure_episodes_label_key_form" {
-    expr = "label_key IS NULL OR label_key ~ '^lk1:[0-9a-f]{64}$'"
+    expr = "label_key IS NULL OR label_key ~ '^lk[12]:[0-9a-f]{64}$' OR label_key ~ '^refused:[a-z0-9_]+$'"
   }
 
   check "failure_episodes_label_pair" {
-    expr = "(label_key IS NULL) = (label IS NULL)"
+    expr = "(label_key IS NULL AND label IS NULL) OR (label_key IS NOT NULL AND ((label_key ~ '^refused:' AND label IS NULL) OR (label_key ~ '^lk[12]:' AND label IS NOT NULL)))"
   }
 }
 
@@ -3210,7 +3285,7 @@ table "label_policy" {
 # -----------------------------------------------------------------------------
 # label_policy_held -- the label policies this tier holds, one row per
 # declaration; the newest row of an id is current and at most one row is active
-# (DRAFT-DESIGN-first-dimension-slice section 5.2, migration 20261203000000).
+# (migration 20261203000000).
 # -----------------------------------------------------------------------------
 table "label_policy_held" {
   schema = schema.public

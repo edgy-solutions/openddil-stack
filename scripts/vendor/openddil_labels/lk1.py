@@ -3,7 +3,7 @@
 Implements DESIGN-2026-11-06-adr0055-compatibility-slice section 1.2 (the
 canonical form and the key; the lk1 prefix is the form's version) and
 ADR-0055 section 2 (declared-empty and absent differ; no originator is
-unlabelled): SPEC-labels.md, lk1.py.
+unlabelled).
 
 Nothing calls this module yet.
 """

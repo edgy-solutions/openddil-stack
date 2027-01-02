@@ -1,7 +1,6 @@
 """
 label_policy_held and the label_key_stamp that reads it:
-schema/migrations/20261203000000_label_policy_held.sql, whose design is
-DRAFT-DESIGN-first-dimension-slice sections 5.2, 5.4 and 5.8.
+schema/migrations/20261203000000_label_policy_held.sql.
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip). Each

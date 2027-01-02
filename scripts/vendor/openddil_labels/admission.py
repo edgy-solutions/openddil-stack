@@ -3,7 +3,7 @@
 Implements ADR-0055 section 1 (the four-type table, conjunction, undeclared
 fails closed), section 1a (no default anywhere), section 2 (no originator is
 unlabelled), section 3b (high-water of the inputs) and ADR-0029's effective
-audience: SPEC-labels.md, admission.py.
+audience.
 
 Nothing calls this module yet.
 """

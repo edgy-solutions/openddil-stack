@@ -1,7 +1,6 @@
 """
-site_declaration: schema/migrations/20261205000000_site_declaration.sql, whose
-designs are DESIGN-2026-11-06-site-declaration section 1.2 and
-DRAFT-SPEC-label-dims-site-and-census B1.
+site_declaration: schema/migrations/20261205000000_site_declaration.sql, with
+the dims column the label dimension census adds.
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip).

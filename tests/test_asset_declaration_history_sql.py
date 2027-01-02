@@ -1,7 +1,6 @@
 """
 asset_declaration_history, asset_declaration.amend_reason and the widened source
-checks: schema/migrations/20261204000000_asset_declaration_history.sql, whose
-design is DRAFT-DESIGN-first-dimension-slice sections 2.4 and 10.5.
+checks: schema/migrations/20261204000000_asset_declaration_history.sql.
 
 The postgres tests skip without OPENDDIL_TEST_PG_DSN and psql, exactly as
 tests/test_label_body_verify_sql.py skips (CI fails the job on any skip). Each
@@ -96,7 +95,8 @@ def test_the_history_has_the_declarations_columns_in_the_migration_and_in_hcl():
     assert columns == COLUMNS + ["replaced_at"]
     assert columns == re.findall(r'column "(\w+)" \{', lbv._hcl_table(HIST))
     current = set(re.findall(r'column "(\w+)" \{', lbv._hcl_table("asset_declaration")))
-    assert current - set(columns) == {"updated_at", "label_key", "label"}
+    # The history is store-only and carries no label columns.
+    assert current - set(columns) == {"updated_at", "label_key", "label", "label_declared_under"}
 
 
 def test_the_dims_check_is_the_declarations_own():

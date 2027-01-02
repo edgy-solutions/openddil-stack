@@ -4,7 +4,6 @@
 For one pending policy file: which declarations, in use at this tier, state no
 value for a dimension that the policy declares (every dimension except nation)?
 Activation would withhold the records they cover (ADR-0055 section 1).
-DRAFT-SPEC-label-dims-site-and-census, Part A.
 
     python scripts/census_label_dims.py --policy FILE --helm-dir ../openddil-helm \\
         -n NS --pod POD [--site-dims-read] [--accepted-list FILE] --out DIR
@@ -221,7 +220,7 @@ VERDICTS = (STATED, NO_VALUE, OUT_OF_VOCAB, MALFORMED, CANNOT_STATE, UNDECLARED,
             NOT_CARRIED_ACCEPTED, COVERED, RULE_ACCEPTED, RULE_NOT_RUNNING)
 RECORDS = frozenset({"entity", "logistics", "spares"})  # site_declaration.records
 # Which tables a site declaration's record types reach. This is the census's own
-# mapping (lane 03, 4 December) and is not yet in a design.
+# mapping (4 December) and is not yet in a design.
 RECORD_TABLES = {"logistics": ("asset_logistics_status", "asset_fielding"),
                  "spares": ("parts_availability",)}
 
