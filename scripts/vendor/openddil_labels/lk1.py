@@ -1,7 +1,7 @@
 """The lk1 label key: canonical form, key, body, verification, golden vectors.
 
-Implements the ADR-0055 compatibility slice's lk1 key (the canonical form and
-the key; the lk1 prefix is the form's version) and
+Implements DESIGN-2026-11-06-adr0055-compatibility-slice section 1.2 (the
+canonical form and the key; the lk1 prefix is the form's version) and
 ADR-0055 section 2 (declared-empty and absent differ; no originator is
 unlabelled).
 

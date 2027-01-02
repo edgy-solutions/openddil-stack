@@ -1,10 +1,10 @@
-"""The second lab's three review policy files, byte copies, read by the stack's own reader.
+"""Three review policy files a lab runs, byte copies, read by the stack's own reader.
 
-The holder-scoped file is the one the second lab adopted on 19 December. It carries
+The holder-scoped file is the one the lab adopted on 19 December. It carries
 `widen_roles` and `holder_widen_roles`; the labels library accepted `widen_roles` from
 contracts #74 and accepts `holder_widen_roles` from contracts ee5bd3b. A vendored
-library older than ee5bd3b fails this file. The copies sit in tests/policies/second-lab/
-and are pinned by sha256.
+library older than ee5bd3b fails this file. The copies sit in tests/policies/lab-adopted/
+and are pinned by sha256. Their policy identifiers are the lab's own and stay as written.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import pytest
 
 TESTS = Path(__file__).parent
 SCRIPTS = TESTS.parent / "scripts"
-LAB = TESTS / "policies" / "second-lab"
+LAB = TESTS / "policies" / "lab-adopted"
 _spec = importlib.util.spec_from_file_location("label_policy_files", SCRIPTS / "label_policy_files.py")
 lpf = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lpf)

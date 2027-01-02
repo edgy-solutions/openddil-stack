@@ -42,8 +42,8 @@ DECL = {
     ],
 }
 
-# Expected class keys, computed once with the contracts library (checkout
-# ~/git/openddil/wt/contracts-holder-site at ee5bd3b): rollup.class_key of
+# Expected class keys, computed once with the contracts library
+# (openddil-contracts at ee5bd3b): rollup.class_key of
 # {"nation": {"rollup": true, "release": REL}, "data_rights_holder": HOLDERS}
 # over lib/python/openddil_labels/vectors/class_label.json's declaration with
 # policy_id urn:oid:1.3.6.1.4.1.32473.2, run with python -I and PYTHONPATH set
